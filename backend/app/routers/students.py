@@ -9,7 +9,7 @@ from sqlalchemy import func
 from app.config import settings
 from app.database import get_db
 from app.models.user import Profile, Student
-from app.models.academic import Department, Branch, Division, AcademicOffering, StudentEnrollment
+from app.models.academic import Department, Branch, Division, AcademicOffering, StudentEnrollment, TeacherOffering
 from app.models.biometric import StudentFaceEmbedding
 from app.models.attendance import AttendanceRecord, AttendanceSession
 from app.schemas.student import StudentRegisterRequest, StudentResponse
@@ -84,20 +84,24 @@ def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_
     db.add(student)
     db.flush()
 
-    # Auto-enroll into all offerings matching this division name and semester
+    # Auto-enroll ONLY into offerings actively chosen by a teacher for the exact same branch, division & semester
+    target_branch = (payload.branch_code or "CSE").strip().upper()
     target_div_name = (payload.division_name or "A").strip().upper()
     target_sem = payload.semester or 3
-    matching_divs = db.query(Division).filter(
-        Division.division_name.ilike(target_div_name),
-        Division.semester == target_sem
-    ).all()
-    matching_div_ids = [d.id for d in matching_divs]
-    if division and division.id not in matching_div_ids:
-        matching_div_ids.append(division.id)
 
-    offerings = db.query(AcademicOffering).filter(
-        AcademicOffering.division_id.in_(matching_div_ids)
-    ).all()
+    offerings = (
+        db.query(AcademicOffering)
+        .join(TeacherOffering, TeacherOffering.offering_id == AcademicOffering.id)
+        .join(Division, AcademicOffering.division_id == Division.id)
+        .join(Branch, Division.branch_id == Branch.id)
+        .filter(
+            Branch.branch_code.ilike(target_branch),
+            Division.division_name.ilike(target_div_name),
+            AcademicOffering.semester == target_sem,
+        )
+        .distinct()
+        .all()
+    )
     for off in offerings:
         db.add(StudentEnrollment(student_id=student.id, offering_id=off.id, status="enrolled"))
 
@@ -256,54 +260,14 @@ def get_my_attendance(
         safe_miss_overall = 0
         recovery_needed_overall = max(1, math.ceil((0.75 * total_classes - attended_classes) / 0.25))
 
-    # Dynamic Cohort Subject Discovery (Division & Semester Matching):
-    # Any subject offering belonging to the student's Division & Semester is automatically bound to the student.
-    div_name = (student.division.division_name if student.division else "A").strip().upper()
-    sem = student.semester or (student.division.semester if student.division else 3)
-
-    matching_divs = db.query(Division).filter(
-        Division.division_name.ilike(div_name),
-        (Division.semester == sem) | (Division.semester.is_(None)) | (Division.semester == 0)
-    ).all()
-    matching_div_ids = [d.id for d in matching_divs]
-    if student.division_id and student.division_id not in matching_div_ids:
-        matching_div_ids.append(student.division_id)
-
-    # 1. Offerings for matching divisions (check by division IDs and division name + semester)
-    division_offerings = db.query(AcademicOffering).filter(
-        (AcademicOffering.division_id.in_(matching_div_ids)) | (
-            ((AcademicOffering.semester == sem) | (AcademicOffering.semester.is_(None))) &
-            AcademicOffering.division.has(Division.division_name.ilike(div_name))
-        )
-    ).all()
-
-    # 2. Offerings explicitly enrolled
+    # Only display offerings the student is actively enrolled in (bound when a teacher chooses a matching subject)
     enrolled_offerings = [
         e.offering for e in db.query(StudentEnrollment).filter(
             StudentEnrollment.student_id == student.id,
             StudentEnrollment.status == "enrolled"
         ).all() if e.offering
     ]
-
-    all_offerings_map = {}
-    for off in division_offerings + enrolled_offerings:
-        if off and off.id not in all_offerings_map:
-            all_offerings_map[off.id] = off
-
-    # Auto-enroll student into any missing matching offerings for persistent tracking
-    for off_id, off in all_offerings_map.items():
-        existing_enr = db.query(StudentEnrollment).filter(
-            StudentEnrollment.student_id == student.id,
-            StudentEnrollment.offering_id == off_id
-        ).first()
-        if not existing_enr:
-            db.add(StudentEnrollment(
-                student_id=student.id,
-                offering_id=off_id,
-                status="enrolled"
-            ))
-
-    db.commit()
+    all_offerings_map = {off.id: off for off in enrolled_offerings}
 
     subjects_map = {}
     for off in all_offerings_map.values():

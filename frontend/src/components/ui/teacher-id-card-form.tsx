@@ -84,8 +84,8 @@ export const TeacherIdCardForm = ({
   const [designation, setDesignation] = useState(defaultValues?.designation || "Assistant Professor");
   const [course, setCourse] = useState(defaultValues?.course || "Computer Science & Engineering");
   const [branchCode, setBranchCode] = useState(defaultValues?.branchCode || "CSE");
-  const [subjectCode, setSubjectCode] = useState(defaultValues?.subjectCode || "CS301");
-  const [subjectName, setSubjectName] = useState(defaultValues?.subjectName || "Computer Networks");
+  const [subjectCode, setSubjectCode] = useState(defaultValues?.subjectCode ?? "");
+  const [subjectName, setSubjectName] = useState(defaultValues?.subjectName ?? "");
   const [division, setDivision] = useState(defaultValues?.division || "A");
   const [semester, setSemester] = useState(defaultValues?.semester || 3);
   const [academicYear, setAcademicYear] = useState(defaultValues?.academicYear || "2026-2027");
@@ -141,8 +141,9 @@ export const TeacherIdCardForm = ({
     const deptValid = !!department;
     const desigValid = !!designation;
     const courseValid = course.trim().length >= 2;
-    const sCodeValid = subjectCode.trim().length >= 2;
-    const sNameValid = subjectName.trim().length >= 2;
+    const hasEitherSubject = subjectCode.trim().length > 0 || subjectName.trim().length > 0;
+    const sCodeValid = !hasEitherSubject || subjectCode.trim().length >= 2;
+    const sNameValid = !hasEitherSubject || subjectName.trim().length >= 2;
     const divValid = division.trim().length >= 1;
     const semValid = semester >= 1 && semester <= 8;
     const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length >= 5;
@@ -356,7 +357,7 @@ export const TeacherIdCardForm = ({
               className="text-[7.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-amber-400/20 text-amber-300 border border-amber-400/30 text-center max-w-[190px] truncate"
               title={`${subjectCode} - ${subjectName}`}
             >
-              {subjectCode || "CS301"} • {subjectName || "Computer Networks"}
+              {subjectCode ? `${subjectCode} • ${subjectName}` : "No initial subject (add in dashboard)"}
             </span>
             <span className="text-[7.5px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
               Div {division || "—"} • Sem {semester || "—"} • {branchCode || "—"}

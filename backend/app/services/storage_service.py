@@ -45,7 +45,7 @@ class LocalStorageProvider(BaseStorageProvider):
         # Sanitize object_key and prevent directory traversal (e.g., ../../../)
         clean_key = object_key.replace("\\", "/").lstrip("/")
         target_path = (self.root_path / clean_key).resolve()
-        if not str(target_path).startswith(str(self.root_path)):
+        if not target_path.is_relative_to(self.root_path):
             raise ValueError(f"Security Alert: Directory traversal attempt detected: {object_key}")
         return target_path
 

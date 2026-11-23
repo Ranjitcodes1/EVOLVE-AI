@@ -147,7 +147,7 @@ def require_roles(allowed_roles: List[str]):
             normalized.add("faculty")
 
     def role_checker(current_user: Profile = Depends(get_current_user)) -> Profile:
-        if current_user.role not in normalized and "admin" not in normalized:
+        if current_user.role not in normalized and current_user.role != "admin":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Access denied for role '{current_user.role}'."

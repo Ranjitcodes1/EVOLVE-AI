@@ -109,7 +109,7 @@ async def upload_classroom_assets(
 def get_session_asset_image(
     session_id: str,
     asset_id: str,
-    current_user: Profile = Depends(get_current_user),
+    current_user: Profile = Depends(require_roles(["faculty", "teacher", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Secure Authenticated Stream for Classroom Capture Photos."""
@@ -302,7 +302,7 @@ def export_session_csv(
 @router.post("/maintenance/purge-expired")
 def trigger_purge_maintenance(
     force_all: bool = False,
-    current_user: Profile = Depends(require_roles(["faculty", "teacher"])),
+    current_user: Profile = Depends(require_roles(["admin"])),
     db: Session = Depends(get_db)
 ):
     """Triggers 30-day raw capture auto-purge maintenance."""

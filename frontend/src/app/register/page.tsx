@@ -31,15 +31,16 @@ function RegisterStudentContent() {
   const isUpdateMode = searchParams.get("mode") === "update";
   const { user, login, logout } = useAuth();
 
-  // AUTO-REDIRECT GUARD: If already logged in as a student and NOT in update mode, land directly on report
-  // If another role is active, clear it so student registration starts clean
+  const [justRegistered, setJustRegistered] = useState(false);
+
+  // AUTO-REDIRECT GUARD: Only redirect already-logged-in students on initial visit (not mid-registration Step 2)
   useEffect(() => {
-    if (user && user.role === "student" && !isUpdateMode) {
+    if (user && user.role === "student" && !isUpdateMode && !justRegistered) {
       router.replace("/student");
     } else if (user && user.role !== "student") {
       logout(null);
     }
-  }, [user, isUpdateMode, router, logout]);
+  }, [user, isUpdateMode, justRegistered, router, logout]);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -208,9 +209,10 @@ function RegisterStudentContent() {
 
     try {
       await api.registerStudent(payload);
-      // Auto-login to authenticate for face enrollment upload
-      await login(payload.email, payload.password);
+      setJustRegistered(true);
       setStep(2);
+      // Authenticate silently without redirecting away from Step 2 (Face ID capture)
+      await login(payload.email, payload.password, false);
     } catch (err: any) {
       setError(err.message || "Failed to register student details. Please verify institutional unique URN/email.");
     } finally {

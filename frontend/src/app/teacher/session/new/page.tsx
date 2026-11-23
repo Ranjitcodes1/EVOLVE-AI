@@ -235,8 +235,19 @@ function NewAttendanceSessionContent() {
       );
       await api.uploadSessionAssets(sess.session_id, files);
 
-      // 3. Trigger ArcFace 512-d multi-face recognition
+      // 3. Trigger ArcFace 512-d multi-face recognition and wait for background worker to finish
       await api.processRecognition(sess.session_id);
+
+      for (let attempt = 0; attempt < 90; attempt++) {
+        const st = await api.getSessionStatus(sess.session_id);
+        if (st.task_status === "completed" || st.session_status === "review_required") {
+          break;
+        }
+        if (st.task_status === "failed") {
+          throw new Error(st.error || "Face recognition failed while processing classroom photos.");
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
 
       // 4. Navigate to interactive review & lock screen
       router.push(`/teacher/session/${sess.session_id}`);

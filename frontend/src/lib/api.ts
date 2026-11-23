@@ -345,10 +345,21 @@ class ApiClient {
     });
   }
 
-  async processRecognition(sessionId: string): Promise<SessionProposalsResponse> {
-    return this.request<SessionProposalsResponse>(`/attendance/sessions/${sessionId}/process`, {
+  async processRecognition(sessionId: string): Promise<{ task_id: string; session_id: string; status: string }> {
+    return this.request(`/attendance/sessions/${sessionId}/process`, {
       method: "POST",
     });
+  }
+
+  async getSessionStatus(sessionId: string): Promise<{
+    session_status: string;
+    task_status: string;
+    stage: string;
+    progress_pct: number;
+    faces_detected?: number;
+    error?: string | null;
+  }> {
+    return this.request(`/attendance/sessions/${sessionId}/status`);
   }
 
   async getProposals(sessionId: string): Promise<SessionProposalsResponse> {
@@ -370,6 +381,26 @@ class ApiClient {
 
   getExportUrl(sessionId: string) {
     return `${API_BASE}/attendance/sessions/${sessionId}/export`;
+  }
+
+  async downloadSessionCsv(sessionId: string): Promise<void> {
+    const token = this.getToken();
+    const cleanBase = API_BASE.endsWith("/api/v1") ? API_BASE : `${API_BASE}/api/v1`;
+    const res = await fetch(`${cleanBase}/attendance/sessions/${sessionId}/export`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      throw new Error("Failed to export attendance CSV");
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `attendance_${sessionId.slice(0, 8)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
   }
 
   // Admin

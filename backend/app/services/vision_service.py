@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
 import cv2
@@ -43,13 +44,16 @@ class VisionService:
         self._arcface_output: str = ""
         self._active_model: str = settings.BIOMETRIC_MODEL
         self._models_loaded: bool = False
+        self._model_lock = threading.Lock()
         self._initialized = True
 
     def _ensure_models_loaded(self):
         """Lazy-loads AI models on first inference to ensure lightweight <50MB cold-boot."""
         if not self._models_loaded:
-            self._init_models()
-            self._models_loaded = True
+            with self._model_lock:
+                if not self._models_loaded:
+                    self._init_models()
+                    self._models_loaded = True
 
     def _init_models(self):
         print(f"Initializing Vision Engine (Primary: {self._active_model})...")
@@ -109,8 +113,9 @@ class VisionService:
         """
         self._ensure_models_loaded()
         if self._arcface_session is not None and self._active_model == "arcface_512d":
-            # ArcFace input: (1, 112, 112, 3), float32 normalized to [-1, 1]
-            resized = cv2.resize(aligned_face, (112, 112)).astype(np.float32)
+            # ArcFace input: (1, 112, 112, 3) RGB, float32 normalized to [-1, 1]
+            rgb_face = cv2.cvtColor(aligned_face, cv2.COLOR_BGR2RGB)
+            resized = cv2.resize(rgb_face, (112, 112)).astype(np.float32)
             normalized = (resized - 127.5) / 128.0
             blob = np.expand_dims(normalized, axis=0)
             
@@ -344,7 +349,7 @@ class VisionService:
                     "roll_number": st_info.get("roll_number"),
                     "proposed_status": "absent",
                     "similarity": None,
-                    "review_state": "unidentified",
+                    "review_state": "not_detected",
                     "marking_method": "ai_proposed"
                 })
                 not_detected_count += 1

@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -108,20 +108,25 @@ def resolve_or_create_offering(
         db.add(offering)
         db.flush()
 
-    # Auto-enroll all students belonging to this division name and semester
-    matching_divs = db.query(Division).filter(
-        Division.division_name.ilike(d_name),
-        Division.semester == semester
-    ).all()
+    # Auto-enroll ONLY active students whose Branch, Division, and Semester match this offering
+    matching_divs = (
+        db.query(Division)
+        .join(Branch, Division.branch_id == Branch.id)
+        .filter(
+            Branch.branch_code.ilike(b_code),
+            Division.division_name.ilike(d_name),
+            Division.semester == semester,
+        )
+        .all()
+    )
     matching_div_ids = [d.id for d in matching_divs]
     if div.id not in matching_div_ids:
         matching_div_ids.append(div.id)
 
     students = db.query(Student).filter(
-        (Student.division_id.in_(matching_div_ids)) | (
-            (Student.semester == semester) & Student.division.has(Division.division_name.ilike(d_name))
-        ),
-        Student.status == "active"
+        Student.division_id.in_(matching_div_ids),
+        Student.semester == semester,
+        Student.status == "active",
     ).all()
     for s in students:
         existing_enr = db.query(StudentEnrollment).filter(

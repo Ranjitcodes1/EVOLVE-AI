@@ -7,7 +7,7 @@ import { api, UserProfile } from "./api";
 interface AuthContextType {
   user: UserProfile | null;
   isLoading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string, redirect?: boolean) => Promise<void>;
   logout: (redirectTo?: any) => void;
   quickLogin: (role: "teacher" | "student" | "admin") => Promise<void>;
 }
@@ -97,7 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(false);
   }, []);
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string, redirect: boolean = true) => {
     setIsLoading(true);
     try {
       const res = await api.login(email, password);
@@ -111,12 +111,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         entity_id: res.entity_id,
       });
 
-      if (unifiedRole === "teacher") {
-        router.push("/teacher");
-      } else if (unifiedRole === "student") {
-        router.push("/student");
-      } else if (unifiedRole === "admin") {
-        router.push("/admin");
+      if (redirect) {
+        if (unifiedRole === "teacher") {
+          router.push("/teacher");
+        } else if (unifiedRole === "student") {
+          router.push("/student");
+        } else if (unifiedRole === "admin") {
+          router.push("/admin");
+        }
       }
     } finally {
       setIsLoading(false);

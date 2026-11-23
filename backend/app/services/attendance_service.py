@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from app.config import settings
-from app.models.academic import AcademicOffering, TeacherOffering, StudentEnrollment
+from app.models.academic import AcademicOffering, TeacherOffering, StudentEnrollment, Division
 from app.models.user import Student, Teacher, Profile
 from app.models.biometric import StudentFaceEmbedding
 from app.models.attendance import (
@@ -215,6 +215,7 @@ class AttendanceService:
                     record.status = p["proposed_status"]
                     record.recognition_similarity = p["similarity"]
                     record.review_state = p["review_state"]
+                    record.correction_reason = p.get("correction_reason")
                     record.marked_by = teacher_profile_id
                     record.marking_method = "ai_proposed"
             else:
@@ -224,6 +225,7 @@ class AttendanceService:
                     status=p["proposed_status"],
                     recognition_similarity=p["similarity"],
                     review_state=p["review_state"],
+                    correction_reason=p.get("correction_reason"),
                     marked_by=teacher_profile_id,
                     marking_method="ai_proposed"
                 )

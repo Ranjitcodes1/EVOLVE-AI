@@ -9,7 +9,7 @@ from app.models.attendance import (
     AttendanceRecord,
     AttendanceCaptureAsset
 )
-from app.models.academic import AcademicOffering, StudentEnrollment
+from app.models.academic import AcademicOffering, StudentEnrollment, Division
 from app.models.user import Student, Teacher
 from app.models.biometric import StudentFaceEmbedding
 from app.services.vision_service import vision_service
@@ -165,6 +165,7 @@ def execute_session_vision_task(session_id: str, teacher_profile_id: str, task_i
                     record.status = p["proposed_status"]
                     record.recognition_similarity = p["similarity"]
                     record.review_state = p["review_state"]
+                    record.correction_reason = p.get("correction_reason")
                     record.marking_method = "ai_proposed"
             else:
                 record = AttendanceRecord(
@@ -173,6 +174,7 @@ def execute_session_vision_task(session_id: str, teacher_profile_id: str, task_i
                     status=p["proposed_status"],
                     recognition_similarity=p["similarity"],
                     review_state=p["review_state"],
+                    correction_reason=p.get("correction_reason"),
                     marked_by=teacher_profile_id,
                     marking_method="ai_proposed"
                 )

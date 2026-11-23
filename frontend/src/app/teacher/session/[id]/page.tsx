@@ -202,14 +202,14 @@ function AttendanceReviewContent({ sessionId }: { sessionId: string }) {
 
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-3">
-          <a
-            href={api.getExportUrl(sessionId)}
-            download
+          <button
+            type="button"
+            onClick={() => api.downloadSessionCsv(sessionId).catch((e) => setError(e.message))}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border-2 border-slate-900 bg-white text-slate-950 font-black text-xs uppercase tracking-wider shadow-[2px_2px_0_#0d0d0d] hover:bg-slate-50 transition active:translate-y-0.5"
           >
             <Download className="h-4 w-4 text-slate-900 stroke-[2.5]" />
             Export CSV
-          </a>
+          </button>
 
           {!isConfirmed ? (
             <button
