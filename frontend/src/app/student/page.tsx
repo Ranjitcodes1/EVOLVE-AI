@@ -64,10 +64,20 @@ export default function StudentDashboard() {
     method?: string;
   } | null>(null);
 
-  // AUTH GUARD: If not logged in as student, redirect directly to student sign-in
+  // AUTH GUARD: If not logged in as student, redirect to student sign-in (preserving ?join=CODE!)
   useEffect(() => {
     if (!isLoading && (!user || user.role !== "student")) {
-      router.replace("/login?role=student");
+      let joinCode = "";
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        joinCode = (params.get("join") || sessionStorage.getItem("snapclass_pending_join") || "").trim().toUpperCase();
+        if (joinCode) {
+          try {
+            sessionStorage.setItem("snapclass_pending_join", joinCode);
+          } catch {}
+        }
+      }
+      router.replace(joinCode ? `/login?role=student&join=${encodeURIComponent(joinCode)}` : "/login?role=student");
     }
   }, [user, isLoading, router]);
 
@@ -104,6 +114,9 @@ export default function StudentDashboard() {
     setJoinMessage(null);
     try {
       const res = await api.joinClassByCode(trimmed);
+      try {
+        sessionStorage.removeItem("snapclass_pending_join");
+      } catch {}
       setJoinMessage({ type: "success", text: res.message });
       setJoinCodeInput("");
       await fetchAttendance(true);
@@ -117,7 +130,7 @@ export default function StudentDashboard() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
-    const joinParam = params.get("join");
+    const joinParam = params.get("join") || sessionStorage.getItem("snapclass_pending_join");
     if (joinParam) {
       setJoinCodeInput(joinParam.trim().toUpperCase());
     }

@@ -37,6 +37,8 @@ export interface TeacherOffering {
   enrolled_students_count: number;
   join_code?: string | null;
   join_code_locked?: boolean;
+  require_approval?: boolean;
+  pending_count?: number;
 }
 
 export interface AttendanceProposalItem {
@@ -125,6 +127,17 @@ export interface CsvImportResult {
   rows: CsvImportRow[];
 }
 
+export interface PendingRosterStudent {
+  student_id: string;
+  urn: string;
+  full_name: string;
+  roll_number: string;
+  branch_code: string;
+  division_name: string;
+  semester: number;
+  has_face_enrolled: boolean;
+}
+
 export interface OfferingRosterResponse {
   offering_id: string;
   subject_code: string;
@@ -136,6 +149,7 @@ export interface OfferingRosterResponse {
   at_risk_count: number;
   on_track_count: number;
   students: OfferingRosterStudent[];
+  pending_students?: PendingRosterStudent[];
 }
 
 export interface StudentDashboardData {
@@ -305,6 +319,21 @@ class ApiClient {
     return this.request<StudentDashboardData>("/students/me/attendance");
   }
 
+  async getJoinInfo(joinCode: string): Promise<{
+    offering_id: string;
+    join_code: string;
+    subject_code: string;
+    subject_name: string;
+    branch_code: string;
+    division_name: string;
+    semester: number;
+    teacher_name: string;
+    join_code_locked: boolean;
+    require_approval: boolean;
+  }> {
+    return this.request(`/students/join-info/${encodeURIComponent(joinCode.trim().toUpperCase())}`);
+  }
+
   async joinClassByCode(joinCode: string): Promise<{
     status: string;
     message: string;
@@ -387,6 +416,37 @@ class ApiClient {
         body: JSON.stringify({ locked }),
       }
     );
+  }
+
+  async toggleRequireApproval(
+    offeringId: string,
+    requireApproval: boolean
+  ): Promise<{ offering_id: string; require_approval: boolean }> {
+    return this.request<{ offering_id: string; require_approval: boolean }>(
+      `/teachers/offerings/${offeringId}/join-code/approval`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ require_approval: requireApproval }),
+      }
+    );
+  }
+
+  async approvePendingStudent(offeringId: string, studentId: string) {
+    return this.request(`/teachers/offerings/${offeringId}/students/${studentId}/approve`, {
+      method: "POST",
+    });
+  }
+
+  async approveAllPendingStudents(offeringId: string): Promise<{ offering_id: string; approved_count: number }> {
+    return this.request(`/teachers/offerings/${offeringId}/students/approve-all`, {
+      method: "POST",
+    });
+  }
+
+  async removeStudentFromOffering(offeringId: string, studentId: string) {
+    return this.request(`/teachers/offerings/${offeringId}/students/${studentId}`, {
+      method: "DELETE",
+    });
   }
 
   async importRosterCsv(

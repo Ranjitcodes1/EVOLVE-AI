@@ -18,6 +18,7 @@ function LoginFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const roleParam = searchParams.get("role");
+  const joinParam = searchParams.get("join");
 
   const { user, login, logout, isLoading } = useAuth();
   const [email, setEmail] = useState("");
@@ -32,7 +33,14 @@ function LoginFormContent() {
 
       if (!expectedRole || userRole === expectedRole) {
         if (userRole === "student") {
-          router.replace("/student");
+          const pendingJoin =
+            joinParam ||
+            (typeof window !== "undefined" ? sessionStorage.getItem("snapclass_pending_join") : null);
+          if (pendingJoin) {
+            router.replace(`/join/${encodeURIComponent(pendingJoin.trim().toUpperCase())}`);
+          } else {
+            router.replace("/student");
+          }
         } else if (userRole === "teacher") {
           router.replace("/teacher");
         } else if (userRole === "admin") {
@@ -42,7 +50,7 @@ function LoginFormContent() {
         logout(null);
       }
     }
-  }, [user, router, roleParam, logout]);
+  }, [user, router, roleParam, joinParam, logout]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

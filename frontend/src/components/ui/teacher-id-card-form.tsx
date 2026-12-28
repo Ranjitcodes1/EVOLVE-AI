@@ -272,6 +272,7 @@ export const TeacherIdCardForm = ({
         type="file"
         accept="image/*"
         className="hidden"
+        style={{ display: "none" }}
         onChange={handleInternalFileChange}
       />
 

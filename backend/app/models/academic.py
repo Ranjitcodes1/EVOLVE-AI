@@ -88,6 +88,7 @@ class AcademicOffering(Base):
     section = Column(String, default="Default")
     join_code = Column(String, unique=True, index=True, nullable=True)
     join_code_locked = Column(Boolean, default=False, nullable=False)
+    require_approval = Column(Boolean, default=False, nullable=False)
     status = Column(String, default="active")
 
     __table_args__ = (UniqueConstraint("subject_id", "division_id", "academic_year", "semester", name="uq_offering_term"),)

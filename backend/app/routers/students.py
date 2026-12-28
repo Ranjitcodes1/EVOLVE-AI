@@ -182,6 +182,33 @@ def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_
         created_at=student.created_at
     )
 
+@router.get("/join-info/{join_code}")
+def get_join_code_info(join_code: str, db: Session = Depends(get_db)):
+    """Public safe preview for a scanned QR / invite link (no auth required)."""
+    code = (join_code or "").strip().upper()
+    offering = db.query(AcademicOffering).filter(
+        AcademicOffering.join_code.ilike(code),
+        AcademicOffering.status == "active"
+    ).first()
+    if not offering:
+        raise HTTPException(status_code=404, detail=f"No active class found for join code '{code}'")
+
+    teacher_assignment = offering.teacher_assignments[0] if offering.teacher_assignments else None
+    teacher_name = teacher_assignment.teacher.full_name if teacher_assignment and teacher_assignment.teacher else "Faculty"
+
+    return {
+        "offering_id": offering.id,
+        "join_code": offering.join_code,
+        "subject_code": offering.subject.subject_code if offering.subject else "",
+        "subject_name": offering.subject.subject_name if offering.subject else "",
+        "branch_code": offering.division.branch.branch_code if offering.division and offering.division.branch else "",
+        "division_name": offering.division.division_name if offering.division else "",
+        "semester": offering.semester,
+        "teacher_name": teacher_name,
+        "join_code_locked": bool(offering.join_code_locked),
+        "require_approval": bool(offering.require_approval),
+    }
+
 @router.post("/join")
 def join_class_by_code(
     payload: JoinClassRequest,
@@ -210,23 +237,38 @@ def join_class_by_code(
         StudentEnrollment.student_id == student.id,
         StudentEnrollment.offering_id == offering.id
     ).first()
+    subj_label = f"{offering.subject.subject_code} - {offering.subject.subject_name}" if offering.subject else "class"
+
     if existing:
-        if existing.status != "enrolled":
-            existing.status = "enrolled"
+        if existing.status == "enrolled":
+            res_status = "already_enrolled"
+            message = f"You are already enrolled in {subj_label}."
+        elif existing.status == "pending":
+            res_status = "pending"
+            message = f"Your request to join {subj_label} is still pending faculty approval."
+        else:
+            existing.status = "pending" if offering.require_approval else "enrolled"
             db.commit()
-        already_enrolled = True
+            res_status = existing.status
+            message = (
+                f"Request sent to join {subj_label}. Waiting for faculty approval."
+                if res_status == "pending"
+                else f"Joined {subj_label}!"
+            )
     else:
-        db.add(StudentEnrollment(student_id=student.id, offering_id=offering.id, status="enrolled"))
+        new_status = "pending" if offering.require_approval else "enrolled"
+        db.add(StudentEnrollment(student_id=student.id, offering_id=offering.id, status=new_status))
         db.commit()
-        already_enrolled = False
+        res_status = new_status
+        message = (
+            f"Request sent to join {subj_label}. Waiting for faculty approval."
+            if new_status == "pending"
+            else f"Joined {subj_label}!"
+        )
 
     return {
-        "status": "already_enrolled" if already_enrolled else "enrolled",
-        "message": (
-            f"You are already enrolled in {offering.subject.subject_code} - {offering.subject.subject_name}."
-            if already_enrolled
-            else f"Joined {offering.subject.subject_code} - {offering.subject.subject_name}!"
-        ),
+        "status": res_status,
+        "message": message,
         "offering_id": offering.id,
         "subject_code": offering.subject.subject_code if offering.subject else "",
         "subject_name": offering.subject.subject_name if offering.subject else "",

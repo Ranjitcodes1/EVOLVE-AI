@@ -14,6 +14,8 @@ class TeacherOfferingResponse(BaseModel):
     enrolled_students_count: int
     join_code: Optional[str] = None
     join_code_locked: bool = False
+    require_approval: bool = False
+    pending_count: int = 0
 
 class TeacherProfileResponse(BaseModel):
     id: str

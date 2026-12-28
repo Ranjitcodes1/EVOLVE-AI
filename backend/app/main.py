@@ -23,6 +23,9 @@ def _ensure_join_code_schema():
         if "join_code_locked" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE academic_offerings ADD COLUMN join_code_locked BOOLEAN DEFAULT 0 NOT NULL"))
+        if "require_approval" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE academic_offerings ADD COLUMN require_approval BOOLEAN DEFAULT 0 NOT NULL"))
         db = SessionLocal()
         try:
             missing = db.query(AcademicOffering).filter(

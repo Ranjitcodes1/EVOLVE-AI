@@ -319,7 +319,9 @@ def create_custom_offering(
         semester=offering.semester,
         enrolled_students_count=count,
         join_code=offering.join_code,
-        join_code_locked=bool(offering.join_code_locked)
+        join_code_locked=bool(offering.join_code_locked),
+        require_approval=bool(offering.require_approval),
+        pending_count=0
     )
 
 @router.get("/me/offerings", response_model=List[TeacherOfferingResponse])
@@ -387,6 +389,11 @@ def get_my_offerings(
 
         count = len(enrolled_ids)
 
+        pending_count = db.query(StudentEnrollment.id).filter(
+            StudentEnrollment.offering_id == off.id,
+            StudentEnrollment.status == "pending"
+        ).count()
+
         result.append(TeacherOfferingResponse(
             offering_id=off.id,
             subject_code=off.subject.subject_code if off.subject else "",
@@ -399,7 +406,9 @@ def get_my_offerings(
             semester=off.semester,
             enrolled_students_count=count,
             join_code=off.join_code,
-            join_code_locked=bool(off.join_code_locked)
+            join_code_locked=bool(off.join_code_locked),
+            require_approval=bool(off.require_approval),
+            pending_count=pending_count
         ))
 
     db.commit()
@@ -458,6 +467,34 @@ def toggle_offering_join_code_lock(
     offering.join_code_locked = bool(payload.locked)
     db.commit()
     return {"offering_id": offering.id, "join_code_locked": bool(offering.join_code_locked)}
+
+class RequireApprovalRequest(BaseModel):
+    require_approval: bool
+
+@router.patch("/offerings/{offering_id}/join-code/approval")
+def toggle_offering_require_approval(
+    offering_id: str,
+    payload: RequireApprovalRequest,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Toggles whether new students joining via code require teacher approval."""
+    teacher = get_or_create_teacher(current_user, db)
+    offering = db.query(AcademicOffering).filter(AcademicOffering.id == offering_id).first()
+    if not offering:
+        raise HTTPException(status_code=404, detail="Course offering not found")
+
+    if current_user.role != "admin" and teacher:
+        assigned = db.query(TeacherOffering).filter(
+            TeacherOffering.teacher_id == teacher.id,
+            TeacherOffering.offering_id == offering_id
+        ).first()
+        if not assigned:
+            raise HTTPException(status_code=403, detail="Unauthorized: You are not assigned to this course offering")
+
+    offering.require_approval = bool(payload.require_approval)
+    db.commit()
+    return {"offering_id": offering.id, "require_approval": bool(offering.require_approval)}
 
 @router.get("/offerings/csv-template")
 def download_roster_csv_template():
@@ -801,14 +838,15 @@ def get_offering_student_roster(
     if not offering:
         raise HTTPException(status_code=404, detail="Offering not found")
 
-    # 1. Direct enrollments
-    enrollments = db.query(StudentEnrollment).filter(
-        StudentEnrollment.offering_id == offering_id,
-        StudentEnrollment.status == "enrolled"
+    # 1. Direct enrollments (respecting 'removed' and 'pending' states!)
+    all_enrollments = db.query(StudentEnrollment).filter(
+        StudentEnrollment.offering_id == offering_id
     ).all()
-    student_ids = set(e.student_id for e in enrollments)
+    student_ids = {e.student_id for e in all_enrollments if e.status == "enrolled"}
+    excluded_ids = {e.student_id for e in all_enrollments if e.status in ("removed", "pending")}
+    pending_ids = [e.student_id for e in all_enrollments if e.status == "pending"]
 
-    # 2. Union active students in the SAME branch, division & semester and auto-backfill enrollments
+    # 2. Union active students in the SAME branch, division & semester (skipping removed/pending)
     if offering.division:
         off_div_name = offering.division.division_name
         off_sem = offering.semester or offering.division.semester or 3
@@ -826,6 +864,8 @@ def get_offering_student_roster(
             Student.division_id.in_(matching_div_ids)
         ).all()
         for ds in div_students:
+            if ds.id in excluded_ids:
+                continue
             student_ids.add(ds.id)
             existing_enr = db.query(StudentEnrollment).filter(
                 StudentEnrollment.student_id == ds.id,
@@ -843,6 +883,8 @@ def get_offering_student_roster(
             Student.status == "active"
         ).all()
         for ds in div_students:
+            if ds.id in excluded_ids:
+                continue
             student_ids.add(ds.id)
             existing_enr = db.query(StudentEnrollment).filter(
                 StudentEnrollment.student_id == ds.id,
@@ -912,6 +954,24 @@ def get_offering_student_roster(
             "status": s.status
         })
 
+    pending_students = []
+    if pending_ids:
+        p_rows = db.query(Student).filter(Student.id.in_(pending_ids), Student.status == "active").all()
+        for ps in p_rows:
+            pending_students.append({
+                "student_id": ps.id,
+                "urn": ps.urn,
+                "full_name": ps.full_name,
+                "roll_number": ps.roll_number or "—",
+                "branch_code": ps.division.branch.branch_code if ps.division and ps.division.branch else "",
+                "division_name": ps.division.division_name if ps.division else "",
+                "semester": ps.semester,
+                "has_face_enrolled": db.query(StudentFaceEmbedding.id).filter(
+                    StudentFaceEmbedding.student_id == ps.id,
+                    StudentFaceEmbedding.active == True
+                ).first() is not None,
+            })
+
     return {
         "offering_id": offering.id,
         "subject_code": offering.subject.subject_code if offering.subject else "",
@@ -922,8 +982,64 @@ def get_offering_student_roster(
         "total_students": len(roster_list),
         "at_risk_count": at_risk_count,
         "on_track_count": on_track_count,
-        "students": roster_list
+        "students": roster_list,
+        "pending_students": pending_students
     }
+
+@router.post("/offerings/{offering_id}/students/{student_id}/approve")
+def approve_pending_student(
+    offering_id: str,
+    student_id: str,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Approves a pending student join request for an offering."""
+    enr = db.query(StudentEnrollment).filter(
+        StudentEnrollment.offering_id == offering_id,
+        StudentEnrollment.student_id == student_id
+    ).first()
+    if not enr:
+        raise HTTPException(status_code=404, detail="Enrollment request not found")
+    enr.status = "enrolled"
+    db.commit()
+    return {"offering_id": offering_id, "student_id": student_id, "status": "enrolled"}
+
+@router.post("/offerings/{offering_id}/students/approve-all")
+def approve_all_pending_students(
+    offering_id: str,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Approves all pending join requests for an offering in one click."""
+    updated = db.query(StudentEnrollment).filter(
+        StudentEnrollment.offering_id == offering_id,
+        StudentEnrollment.status == "pending"
+    ).update({"status": "enrolled"}, synchronize_session=False)
+    db.commit()
+    return {"offering_id": offering_id, "approved_count": updated}
+
+@router.delete("/offerings/{offering_id}/students/{student_id}")
+def remove_student_from_offering(
+    offering_id: str,
+    student_id: str,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Rejects a pending request or removes an enrolled student from an offering (sticky removal)."""
+    enr = db.query(StudentEnrollment).filter(
+        StudentEnrollment.offering_id == offering_id,
+        StudentEnrollment.student_id == student_id
+    ).first()
+    if enr:
+        enr.status = "removed"
+    else:
+        db.add(StudentEnrollment(
+            student_id=student_id,
+            offering_id=offering_id,
+            status="removed"
+        ))
+    db.commit()
+    return {"offering_id": offering_id, "student_id": student_id, "status": "removed"}
 
 @router.get("/me/sessions", response_model=List[AttendanceSessionSummary])
 def get_my_recent_sessions(

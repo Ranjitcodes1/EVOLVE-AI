@@ -29,6 +29,8 @@ import {
   Unlock,
   Upload,
   QrCode,
+  ShieldCheck,
+  UserMinus,
 } from "lucide-react";
 import {
   api,
@@ -139,7 +141,81 @@ export default function TeacherDashboard() {
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [rotatingCodeId, setRotatingCodeId] = useState<string | null>(null);
   const [lockingCodeId, setLockingCodeId] = useState<string | null>(null);
+  const [approvalToggleId, setApprovalToggleId] = useState<string | null>(null);
+  const [actionStudentId, setActionStudentId] = useState<string | null>(null);
   const [qrOffering, setQrOffering] = useState<TeacherOffering | null>(null);
+
+  const handleToggleRequireApproval = async (off: TeacherOffering) => {
+    setApprovalToggleId(off.offering_id);
+    try {
+      const nextVal = !off.require_approval;
+      const res = await api.toggleRequireApproval(off.offering_id, nextVal);
+      setOfferings((prev) =>
+        prev.map((o) =>
+          o.offering_id === off.offering_id ? { ...o, require_approval: res.require_approval } : o
+        )
+      );
+      if (qrOffering?.offering_id === off.offering_id) {
+        setQrOffering({ ...qrOffering, require_approval: res.require_approval });
+      }
+    } catch (err: any) {
+      alert(err.message || "Failed to toggle approval setting");
+    } finally {
+      setApprovalToggleId(null);
+    }
+  };
+
+  const refreshActiveRosterAndOfferings = async (offeringId: string) => {
+    const [updatedOfferings, updatedRoster] = await Promise.all([
+      api.getTeacherOfferings(),
+      api.getOfferingRoster(offeringId),
+    ]);
+    setOfferings(updatedOfferings);
+    setRosterData(updatedRoster);
+  };
+
+  const handleApproveStudent = async (studentId: string) => {
+    if (!selectedOfferingId) return;
+    setActionStudentId(studentId);
+    try {
+      await api.approvePendingStudent(selectedOfferingId, studentId);
+      await refreshActiveRosterAndOfferings(selectedOfferingId);
+    } catch (err: any) {
+      alert(err.message || "Failed to approve student");
+    } finally {
+      setActionStudentId(null);
+    }
+  };
+
+  const handleApproveAllPending = async () => {
+    if (!selectedOfferingId) return;
+    setActionStudentId("all");
+    try {
+      await api.approveAllPendingStudents(selectedOfferingId);
+      await refreshActiveRosterAndOfferings(selectedOfferingId);
+    } catch (err: any) {
+      alert(err.message || "Failed to approve pending students");
+    } finally {
+      setActionStudentId(null);
+    }
+  };
+
+  const handleRemoveStudent = async (studentId: string, fullName: string, isPending = false) => {
+    if (!selectedOfferingId) return;
+    const msg = isPending
+      ? `Reject ${fullName}'s request to join this class?`
+      : `Remove ${fullName} from this class roster?`;
+    if (!confirm(msg)) return;
+    setActionStudentId(studentId);
+    try {
+      await api.removeStudentFromOffering(selectedOfferingId, studentId);
+      await refreshActiveRosterAndOfferings(selectedOfferingId);
+    } catch (err: any) {
+      alert(err.message || "Failed to remove student");
+    } finally {
+      setActionStudentId(null);
+    }
+  };
   const [copiedLink, setCopiedLink] = useState(false);
 
   // CSV Roster Import Modal State
@@ -742,9 +818,20 @@ export default function TeacherDashboard() {
                       {off.subject_name}
                     </h3>
 
-                    <p className="text-xs text-slate-600 font-bold mt-2 flex items-center gap-1.5">
-                      <Users className="h-3.5 w-3.5 text-slate-400" />
-                      <span>{off.enrolled_students_count} Students Enrolled</span>
+                    <p className="text-xs text-slate-600 font-bold mt-2 flex items-center gap-2 flex-wrap">
+                      <span className="flex items-center gap-1.5">
+                        <Users className="h-3.5 w-3.5 text-slate-400" />
+                        <span>{off.enrolled_students_count} Students Enrolled</span>
+                      </span>
+                      {(off.pending_count || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedOfferingId(off.offering_id)}
+                          className="px-2 py-0.5 rounded-full bg-amber-200 border border-slate-900 text-[10px] font-black text-slate-900 hover:bg-amber-300 transition"
+                        >
+                          {off.pending_count} Pending
+                        </button>
+                      )}
                     </p>
 
                     {off.join_code && (
@@ -786,6 +873,23 @@ export default function TeacherDashboard() {
                             title="Show QR code & invite link"
                           >
                             <QrCode className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRequireApproval(off)}
+                            disabled={approvalToggleId === off.offering_id}
+                            className={`p-1 rounded transition ${
+                              off.require_approval
+                                ? "bg-blue-100 text-blue-700 hover:bg-blue-200"
+                                : "hover:bg-amber-100 text-slate-500 hover:text-slate-900"
+                            }`}
+                            title={
+                              off.require_approval
+                                ? "Approval required ON (click to allow instant join)"
+                                : "Require faculty approval before joining via code"
+                            }
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1071,6 +1175,61 @@ export default function TeacherDashboard() {
                 </div>
               </div>
 
+              {/* Pending Join Requests Queue */}
+              {rosterData.pending_students && rosterData.pending_students.length > 0 && (
+                <div className="p-4 rounded-xl bg-amber-50 border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+                      <ShieldCheck className="h-4 w-4 text-blue-700" />
+                      Pending Join Requests ({rosterData.pending_students.length})
+                    </h4>
+                    <button
+                      type="button"
+                      disabled={actionStudentId === "all"}
+                      onClick={handleApproveAllPending}
+                      className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-black uppercase tracking-wider border-2 border-slate-900 shadow-[1.5px_1.5px_0_#0d0d0d]"
+                    >
+                      Approve All ({rosterData.pending_students.length})
+                    </button>
+                  </div>
+                  <div className="divide-y divide-amber-200 bg-white rounded-lg border border-slate-300">
+                    {rosterData.pending_students.map((ps) => (
+                      <div key={ps.student_id} className="p-2.5 flex items-center justify-between gap-2 flex-wrap text-xs">
+                        <div>
+                          <p className="font-black text-slate-900">
+                            {ps.full_name}{" "}
+                            <span className="font-mono text-[10px] text-slate-500 font-bold">
+                              ({ps.urn} • {ps.branch_code} Div {ps.division_name} Sem {ps.semester})
+                            </span>
+                          </p>
+                          <p className="text-[10px] font-bold text-slate-500">
+                            {ps.has_face_enrolled ? "✓ Face ID Ready" : "⚠ Face Scan Pending"}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={actionStudentId === ps.student_id}
+                            onClick={() => handleApproveStudent(ps.student_id)}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-slate-900 text-[11px] font-black"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionStudentId === ps.student_id}
+                            onClick={() => handleRemoveStudent(ps.student_id, ps.full_name, true)}
+                            className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-slate-900 text-[11px] font-black"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Roster Table */}
               <div className="rounded-xl border-2 border-slate-900 overflow-hidden shadow-[2px_2px_0_#0d0d0d]">
                 <table className="w-full text-left text-xs">
@@ -1081,12 +1240,13 @@ export default function TeacherDashboard() {
                       <th className="py-2.5 px-4 font-black">Lectures Attended</th>
                       <th className="py-2.5 px-4 font-black">Attendance %</th>
                       <th className="py-2.5 px-4 font-black text-right">Academic Standing</th>
+                      <th className="py-2.5 px-3 font-black text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 bg-white">
                     {filteredStudents.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-8 text-center text-slate-500 font-bold">
+                        <td colSpan={6} className="py-8 text-center text-slate-500 font-bold">
                           No students match the current filter.
                         </td>
                       </tr>
@@ -1177,6 +1337,17 @@ export default function TeacherDashboard() {
                               </span>
                             )}
                           </td>
+                          <td className="py-3 px-3 text-right">
+                            <button
+                              type="button"
+                              disabled={actionStudentId === st.student_id}
+                              onClick={() => handleRemoveStudent(st.student_id, st.full_name, false)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-700 hover:bg-rose-50 border border-transparent hover:border-rose-300 transition"
+                              title={`Remove ${st.full_name} from this class`}
+                            >
+                              <UserMinus className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
                         </tr>
                       ))
                     )}
@@ -1218,7 +1389,7 @@ export default function TeacherDashboard() {
             <div className="flex justify-center p-3 bg-slate-50 rounded-xl border-2 border-slate-900">
               <img
                 src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
-                  `${typeof window !== "undefined" ? window.location.origin : ""}/student?join=${qrOffering.join_code}`
+                  `${typeof window !== "undefined" ? window.location.origin : ""}/join/${qrOffering.join_code}`
                 )}`}
                 alt={`Join code QR for ${qrOffering.join_code}`}
                 className="w-48 h-48 rounded-lg"
@@ -1230,7 +1401,7 @@ export default function TeacherDashboard() {
             <button
               type="button"
               onClick={() => {
-                const inviteUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/student?join=${qrOffering.join_code}`;
+                const inviteUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/join/${qrOffering.join_code}`;
                 navigator.clipboard?.writeText(inviteUrl).catch(() => {});
                 setCopiedLink(true);
                 setTimeout(() => setCopiedLink(false), 1800);
