@@ -205,10 +205,17 @@ class VisionService:
         else:
             raise RuntimeError("Face detector or recognizer weights are not initialized.")
 
+    MIN_CLASSROOM_FACE_PX = 28
+    MIN_CLASSROOM_CONF = 0.45
+    PAD_MIN_FACE_PX = 70
+
     def detect_classroom_faces(self, image_bytes: bytes) -> List[Dict[str, Any]]:
         """
         Detects all student faces in a wide-angle lecture hall capture.
-        Returns list of { bbox, confidence, embedding (512-d), is_live, liveness_score }
+        - Filters out tiny noise detections (< 28x28 px or conf < 0.45).
+        - Runs hard PAD liveness enforcement only on large/sharp faces (>= 70 px)
+          to avoid falsely flagging real back-row students as 'printed_photo' spoofs.
+        Returns list of { bbox, confidence, embedding (512-d), is_live, liveness_score, low_res }
         """
         self._ensure_models_loaded()
         img = self._decode_image(image_bytes)
@@ -224,18 +231,38 @@ class VisionService:
             if faces is not None:
                 for face in faces:
                     box = face[0:4].astype(int)
+                    fw, fh = int(box[2]), int(box[3])
+                    conf = float(face[14])
+
+                    # Skip tiny background noise crops that waste CPU and trigger false positives
+                    if fw < self.MIN_CLASSROOM_FACE_PX or fh < self.MIN_CLASSROOM_FACE_PX or conf < self.MIN_CLASSROOM_CONF:
+                        continue
+
                     aligned = self._sface.alignCrop(img, face)
                     embedding = self.extract_embedding_from_aligned(aligned)
-                    liveness = liveness_service.analyze_liveness(
-                        img, [int(box[0]), int(box[1]), int(box[2]), int(box[3])]
-                    )
+
+                    is_low_res = min(fw, fh) < self.PAD_MIN_FACE_PX
+                    if is_low_res:
+                        # Distant back-row faces are naturally softer; skip hard spoof rejection
+                        liveness_is_live = True
+                        liveness_score = 1.0
+                        attack_type = "none"
+                    else:
+                        liveness = liveness_service.analyze_liveness(
+                            img, [int(box[0]), int(box[1]), fw, fh]
+                        )
+                        liveness_is_live = liveness["is_live"]
+                        liveness_score = liveness["liveness_score"]
+                        attack_type = liveness["attack_type"]
+
                     detected.append({
-                        "bbox": [int(box[0]), int(box[1]), int(box[2]), int(box[3])],
-                        "confidence": float(face[14]),
+                        "bbox": [int(box[0]), int(box[1]), fw, fh],
+                        "confidence": conf,
                         "embedding": embedding,
-                        "is_live": liveness["is_live"],
-                        "liveness_score": liveness["liveness_score"],
-                        "attack_type": liveness["attack_type"],
+                        "is_live": liveness_is_live,
+                        "liveness_score": liveness_score,
+                        "attack_type": attack_type,
+                        "low_res": is_low_res,
                     })
         return detected
 
@@ -257,7 +284,7 @@ class VisionService:
         review_thresh: Optional[float] = None
     ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
         """
-        Matches detected classroom faces against the enrolled division roster.
+        Vectorized NumPy matching of detected classroom faces against the enrolled division roster.
         - Intra-session deduplication: ensures each student receives at most 1 proposal.
         - Uses ArcFace (512-d) thresholds (default: likely >= 0.32, review >= 0.20).
         """
@@ -269,33 +296,55 @@ class VisionService:
 
         students_by_id = {s["student_id"]: s for s in enrolled_roster}
 
-        for det in all_detected_faces:
-            det_emb = det["embedding"]
-            best_sim = -1.0
-            best_student_id = None
+        # Filter roster to students with valid embeddings of matching dimensionality
+        valid_roster = [s for s in enrolled_roster if s.get("embedding")]
+        if all_detected_faces and valid_roster:
+            roster_ids = [s["student_id"] for s in valid_roster]
+            roster_mat = np.array([s["embedding"] for s in valid_roster], dtype=np.float32)
+            roster_norms = np.linalg.norm(roster_mat, axis=1, keepdims=True)
+            roster_norms[roster_norms == 0] = 1.0
+            roster_mat = roster_mat / roster_norms
 
-            for student in enrolled_roster:
-                st_emb = student.get("embedding")
-                if not st_emb:
-                    continue
-                sim = self.cosine_similarity(det_emb, st_emb)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_student_id = student["student_id"]
+            # Group detections by embedding dim in case fallback models ever mix dimensions
+            expected_dim = roster_mat.shape[1]
+            compatible_dets = []
+            for det in all_detected_faces:
+                emb = det.get("embedding")
+                if emb is not None and len(emb) == expected_dim:
+                    compatible_dets.append(det)
+                else:
+                    unidentified_count += 1
 
-            if best_student_id and best_sim >= review_thresh:
-                # Deduplication: retain highest confidence detection for each student
-                if best_student_id not in student_best_match or best_sim > student_best_match[best_student_id]["similarity"]:
-                    student_best_match[best_student_id] = {
-                        "student_id": best_student_id,
-                        "similarity": round(best_sim, 3),
-                        "detection_confidence": det["confidence"],
-                        "is_live": det.get("is_live", True),
-                        "liveness_score": det.get("liveness_score", 1.0),
-                        "attack_type": det.get("attack_type", "none"),
-                    }
-            else:
-                unidentified_count += 1
+            if compatible_dets:
+                det_mat = np.array([d["embedding"] for d in compatible_dets], dtype=np.float32)
+                det_norms = np.linalg.norm(det_mat, axis=1, keepdims=True)
+                det_norms[det_norms == 0] = 1.0
+                det_mat = det_mat / det_norms
+
+                # Single vectorized cosine similarity matrix: (num_detections x num_students)
+                sim_matrix = det_mat @ roster_mat.T
+                best_indices = np.argmax(sim_matrix, axis=1)
+                best_scores = sim_matrix[np.arange(len(compatible_dets)), best_indices]
+
+                for det, best_idx, best_sim in zip(compatible_dets, best_indices, best_scores):
+                    sim_val = float(best_sim)
+                    if sim_val >= review_thresh:
+                        best_student_id = roster_ids[int(best_idx)]
+                        # Deduplication: retain highest confidence detection for each student
+                        if best_student_id not in student_best_match or sim_val > student_best_match[best_student_id]["similarity"]:
+                            student_best_match[best_student_id] = {
+                                "student_id": best_student_id,
+                                "similarity": round(sim_val, 3),
+                                "detection_confidence": det["confidence"],
+                                "is_live": det.get("is_live", True),
+                                "liveness_score": det.get("liveness_score", 1.0),
+                                "attack_type": det.get("attack_type", "none"),
+                                "low_res": det.get("low_res", False),
+                            }
+                    else:
+                        unidentified_count += 1
+        else:
+            unidentified_count = len(all_detected_faces)
 
         # Build full proposal roster for every enrolled student
         proposals = []
@@ -310,6 +359,7 @@ class VisionService:
                 is_live = match_data.get("is_live", True)
                 liveness_score = match_data.get("liveness_score", 1.0)
                 attack_type = match_data.get("attack_type", "none")
+                is_low_res = match_data.get("low_res", False)
 
                 correction_reason = None
                 if not is_live:
@@ -322,10 +372,14 @@ class VisionService:
                 elif sim >= likely_thresh:
                     proposed_status = "present"
                     review_state = "accepted"
+                    if is_low_res:
+                        correction_reason = "Distant / low-resolution face match (PAD skipped)"
                     likely_count += 1
                 else:
                     proposed_status = "present"
                     review_state = "needs_review"
+                    if is_low_res:
+                        correction_reason = "Low-resolution / distant face — please verify"
                     review_count += 1
 
                 proposals.append({
