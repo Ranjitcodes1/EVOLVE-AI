@@ -1,11 +1,22 @@
 import uuid
+import secrets
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, DateTime, ForeignKey, Integer, UniqueConstraint
+from sqlalchemy import Column, String, DateTime, ForeignKey, Integer, Boolean, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.database import Base
 
+JOIN_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
 def gen_uuid():
     return str(uuid.uuid4())
+
+def generate_join_code(prefix: str = "") -> str:
+    suffix = "".join(secrets.choice(JOIN_CODE_ALPHABET) for _ in range(4))
+    clean_prefix = "".join(ch for ch in (prefix or "").upper() if ch.isalnum())[:5]
+    if clean_prefix:
+        return f"{clean_prefix}-{suffix}"
+    first = "".join(secrets.choice(JOIN_CODE_ALPHABET) for _ in range(4))
+    return f"{first}-{suffix}"
 
 class Department(Base):
     __tablename__ = "departments"
@@ -75,6 +86,8 @@ class AcademicOffering(Base):
     academic_year = Column(String, nullable=False)
     semester = Column(Integer, nullable=False)
     section = Column(String, default="Default")
+    join_code = Column(String, unique=True, index=True, nullable=True)
+    join_code_locked = Column(Boolean, default=False, nullable=False)
     status = Column(String, default="active")
 
     __table_args__ = (UniqueConstraint("subject_id", "division_id", "academic_year", "semester", name="uq_offering_term"),)

@@ -101,7 +101,8 @@ def execute_session_vision_task(session_id: str, teacher_profile_id: str, task_i
             offering_div = offering.division
             if offering_div:
                 matching_divs = db.query(Division).filter(
-                    Division.division_name == offering_div.division_name,
+                    Division.branch_id == offering_div.branch_id,
+                    Division.division_name.ilike(offering_div.division_name),
                     Division.semester == offering_div.semester
                 ).all()
                 for md in matching_divs:

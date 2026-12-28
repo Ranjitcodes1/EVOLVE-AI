@@ -12,6 +12,8 @@ class TeacherOfferingResponse(BaseModel):
     academic_year: str
     semester: int
     enrolled_students_count: int
+    join_code: Optional[str] = None
+    join_code_locked: bool = False
 
 class TeacherProfileResponse(BaseModel):
     id: str

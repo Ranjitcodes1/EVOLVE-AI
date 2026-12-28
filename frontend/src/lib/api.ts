@@ -15,11 +15,13 @@ export interface StudentProfile {
   urn?: string;
   full_name?: string;
   email?: string;
+  branch_code?: string;
   division_name?: string;
   semester?: number;
   academic_year?: string;
   roll_number?: string;
   institution?: string;
+  has_face_enrolled?: boolean;
 }
 
 export interface TeacherOffering {
@@ -33,6 +35,8 @@ export interface TeacherOffering {
   academic_year: string;
   semester: number;
   enrolled_students_count: number;
+  join_code?: string | null;
+  join_code_locked?: boolean;
 }
 
 export interface AttendanceProposalItem {
@@ -90,7 +94,35 @@ export interface OfferingRosterStudent {
   attended_classes: number;
   attendance_percentage: number | null;
   is_at_risk: boolean;
+  has_face_enrolled?: boolean;
+  is_claimed?: boolean;
   status: string;
+}
+
+export interface CsvImportRow {
+  row_number: number;
+  urn: string;
+  full_name: string;
+  roll_number: string;
+  branch_code: string;
+  division_name: string;
+  semester: number | string;
+  subject_code: string;
+  subject_name: string;
+  status: "new_student" | "existing_student" | "already_enrolled" | "duplicate" | "invalid";
+  note: string;
+}
+
+export interface CsvImportResult {
+  mode: "preview" | "committed";
+  total_rows: number;
+  valid_count: number;
+  new_students: number;
+  existing_students: number;
+  already_enrolled: number;
+  duplicate_rows: number;
+  invalid_rows: number;
+  rows: CsvImportRow[];
 }
 
 export interface OfferingRosterResponse {
@@ -273,6 +305,23 @@ class ApiClient {
     return this.request<StudentDashboardData>("/students/me/attendance");
   }
 
+  async joinClassByCode(joinCode: string): Promise<{
+    status: string;
+    message: string;
+    offering_id: string;
+    subject_code: string;
+    subject_name: string;
+    branch_code: string;
+    division_name: string;
+    semester: number;
+    join_code: string;
+  }> {
+    return this.request("/students/join", {
+      method: "POST",
+      body: JSON.stringify({ join_code: joinCode }),
+    });
+  }
+
   // Teachers
   async registerTeacher(data: {
     email: string;
@@ -318,6 +367,56 @@ class ApiClient {
     return this.request<{ message: string; offering_id: string }>(`/teachers/offerings/${offeringId}`, {
       method: "DELETE",
     });
+  }
+
+  async regenerateJoinCode(offeringId: string): Promise<{ offering_id: string; join_code: string }> {
+    return this.request<{ offering_id: string; join_code: string }>(
+      `/teachers/offerings/${offeringId}/join-code/regenerate`,
+      { method: "POST" }
+    );
+  }
+
+  async toggleJoinCodeLock(
+    offeringId: string,
+    locked: boolean
+  ): Promise<{ offering_id: string; join_code_locked: boolean }> {
+    return this.request<{ offering_id: string; join_code_locked: boolean }>(
+      `/teachers/offerings/${offeringId}/join-code/lock`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ locked }),
+      }
+    );
+  }
+
+  async importRosterCsv(
+    file: File,
+    commit: boolean = false,
+    defaults?: {
+      subject_code?: string;
+      subject_name?: string;
+      branch_code?: string;
+      division_name?: string;
+      semester?: number;
+    }
+  ): Promise<CsvImportResult> {
+    const formData = new FormData();
+    formData.append("file", file);
+    const params = new URLSearchParams({ commit: String(commit) });
+    if (defaults?.subject_code) params.set("default_subject_code", defaults.subject_code);
+    if (defaults?.subject_name) params.set("default_subject_name", defaults.subject_name);
+    if (defaults?.branch_code) params.set("default_branch_code", defaults.branch_code);
+    if (defaults?.division_name) params.set("default_division_name", defaults.division_name);
+    if (defaults?.semester) params.set("default_semester", String(defaults.semester));
+    return this.request<CsvImportResult>(`/teachers/offerings/import-csv?${params.toString()}`, {
+      method: "POST",
+      body: formData,
+    });
+  }
+
+  getCsvTemplateUrl(): string {
+    const cleanBase = API_BASE.endsWith("/api/v1") ? API_BASE : `${API_BASE}/api/v1`;
+    return `${cleanBase}/teachers/offerings/csv-template`;
   }
 
   async getTeacherRecentSessions(): Promise<AttendanceSessionSummary[]> {

@@ -14,12 +14,16 @@ class StudentRegisterRequest(BaseModel):
     semester: int = 3
     roll_number: Optional[str] = None
 
+class JoinClassRequest(BaseModel):
+    join_code: str
+
 class StudentResponse(BaseModel):
     id: str
     profile_id: str
     urn: str
     full_name: str
     email: str
+    branch_code: Optional[str] = None
     division_name: Optional[str] = None
     semester: int
     academic_year: str

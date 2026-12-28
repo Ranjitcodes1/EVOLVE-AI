@@ -1,10 +1,16 @@
+import csv
+import io
+import secrets
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from app.database import get_db
 from app.models.user import Profile, Teacher, Student
+from app.models.biometric import StudentFaceEmbedding
 from app.models.academic import (
     TeacherOffering,
     AcademicOffering,
@@ -13,6 +19,7 @@ from app.models.academic import (
     Branch,
     Division,
     Subject,
+    generate_join_code,
 )
 from app.models.attendance import AttendanceSession, AttendanceRecord
 from app.schemas.teacher import (
@@ -25,6 +32,12 @@ from app.schemas.attendance import AttendanceSessionSummary
 from app.services.auth_service import get_current_user, require_roles, get_password_hash
 
 router = APIRouter(prefix="/teachers", tags=["Teachers"])
+
+def _allocate_unique_join_code(db: Session, prefix: str = "") -> str:
+    code = generate_join_code(prefix)
+    while db.query(AcademicOffering.id).filter(AcademicOffering.join_code == code).first():
+        code = generate_join_code(prefix)
+    return code
 
 def resolve_or_create_offering(
     db: Session,
@@ -103,9 +116,13 @@ def resolve_or_create_offering(
             division_id=div.id,
             academic_year=academic_year,
             semester=semester,
+            join_code=_allocate_unique_join_code(db, s_code),
             status="active"
         )
         db.add(offering)
+        db.flush()
+    elif not offering.join_code:
+        offering.join_code = _allocate_unique_join_code(db, s_code)
         db.flush()
 
     # Auto-enroll ONLY active students whose Branch, Division, and Semester match this offering
@@ -300,7 +317,9 @@ def create_custom_offering(
         department_name=dept.department_name,
         academic_year=offering.academic_year,
         semester=offering.semester,
-        enrolled_students_count=count
+        enrolled_students_count=count,
+        join_code=offering.join_code,
+        join_code_locked=bool(offering.join_code_locked)
     )
 
 @router.get("/me/offerings", response_model=List[TeacherOfferingResponse])
@@ -329,7 +348,11 @@ def get_my_offerings(
 
     result = []
     for off in offerings:
-        # Count all students: explicit enrollments UNION all students registered in matching division
+        if not off.join_code:
+            off.join_code = _allocate_unique_join_code(db, off.subject.subject_code if off.subject else "")
+            db.flush()
+
+        # Count all students: explicit enrollments UNION active students in the SAME branch, division & semester
         enrolled_ids = set(
             e.student_id for e in db.query(StudentEnrollment.student_id).filter(
                 StudentEnrollment.offering_id == off.id,
@@ -341,18 +364,16 @@ def get_my_offerings(
             off_sem = off.semester or off.division.semester or 3
             matching_div_ids = [
                 d.id for d in db.query(Division.id).filter(
+                    Division.branch_id == off.division.branch_id,
                     Division.division_name.ilike(off_div_name),
-                    (Division.semester == off_sem) | (Division.semester.is_(None)) | (Division.semester == 0)
+                    Division.semester == off_sem
                 ).all()
             ]
             if off.division_id not in matching_div_ids:
                 matching_div_ids.append(off.division_id)
             div_students = db.query(Student.id).filter(
                 Student.status == "active",
-                (Student.division_id.in_(matching_div_ids)) | (
-                    ((Student.semester == off_sem) | (Student.semester.is_(None))) &
-                    Student.division.has(Division.division_name.ilike(off_div_name))
-                )
+                Student.division_id.in_(matching_div_ids)
             ).all()
             for (sid,) in div_students:
                 enrolled_ids.add(sid)
@@ -376,10 +397,376 @@ def get_my_offerings(
             department_name=off.division.branch.department.department_name if off.division and off.division.branch and off.division.branch.department else "",
             academic_year=off.academic_year,
             semester=off.semester,
-            enrolled_students_count=count
+            enrolled_students_count=count,
+            join_code=off.join_code,
+            join_code_locked=bool(off.join_code_locked)
         ))
 
+    db.commit()
     return result
+
+@router.post("/offerings/{offering_id}/join-code/regenerate")
+def regenerate_offering_join_code(
+    offering_id: str,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Rotates an offering's join code so old/leaked codes can no longer be used."""
+    teacher = get_or_create_teacher(current_user, db)
+    offering = db.query(AcademicOffering).filter(AcademicOffering.id == offering_id).first()
+    if not offering:
+        raise HTTPException(status_code=404, detail="Course offering not found")
+
+    if current_user.role != "admin" and teacher:
+        assigned = db.query(TeacherOffering).filter(
+            TeacherOffering.teacher_id == teacher.id,
+            TeacherOffering.offering_id == offering_id
+        ).first()
+        if not assigned:
+            raise HTTPException(status_code=403, detail="Unauthorized: You are not assigned to this course offering")
+
+    prefix = offering.subject.subject_code if offering.subject else ""
+    new_code = _allocate_unique_join_code(db, prefix)
+    offering.join_code = new_code
+    db.commit()
+    return {"offering_id": offering.id, "join_code": new_code}
+
+class JoinCodeLockRequest(BaseModel):
+    locked: bool
+
+@router.patch("/offerings/{offering_id}/join-code/lock")
+def toggle_offering_join_code_lock(
+    offering_id: str,
+    payload: JoinCodeLockRequest,
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Locks or unlocks student self-enrollment via join code for an offering."""
+    teacher = get_or_create_teacher(current_user, db)
+    offering = db.query(AcademicOffering).filter(AcademicOffering.id == offering_id).first()
+    if not offering:
+        raise HTTPException(status_code=404, detail="Course offering not found")
+
+    if current_user.role != "admin" and teacher:
+        assigned = db.query(TeacherOffering).filter(
+            TeacherOffering.teacher_id == teacher.id,
+            TeacherOffering.offering_id == offering_id
+        ).first()
+        if not assigned:
+            raise HTTPException(status_code=403, detail="Unauthorized: You are not assigned to this course offering")
+
+    offering.join_code_locked = bool(payload.locked)
+    db.commit()
+    return {"offering_id": offering.id, "join_code_locked": bool(offering.join_code_locked)}
+
+@router.get("/offerings/csv-template")
+def download_roster_csv_template():
+    """Returns a sample CSV roster template for faculty bulk upload."""
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["urn", "full_name", "roll_number", "email", "branch_code", "division_name", "semester", "subject_code", "subject_name"])
+    writer.writerow(["2468901", "Aarav Sharma", "01", "aarav.sharma@college.edu", "CSE", "A", "3", "CS304", "Data Structures & Algorithms"])
+    writer.writerow(["2468902", "Bhavna Patel", "02", "bhavna.patel@college.edu", "CSE", "A", "3", "CS304", "Data Structures & Algorithms"])
+    writer.writerow(["2468903", "Chirag Verma", "03", "", "CSE", "A", "3", "CS304", "Data Structures & Algorithms"])
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=evolve_roster_template.csv"}
+    )
+
+def _normalize_csv_row(raw_row: dict) -> dict:
+    """Maps flexible CSV header aliases to canonical roster keys."""
+    norm = {}
+    for k, v in raw_row.items():
+        if k is None:
+            continue
+        key = str(k).strip().lower().replace("_", " ").replace("-", " ")
+        key = " ".join(key.split())
+        val = (v or "").strip() if isinstance(v, str) else str(v or "").strip()
+        norm[key] = val
+
+    def pick(*aliases):
+        for a in aliases:
+            if a in norm and norm[a] != "":
+                return norm[a]
+        return ""
+
+    return {
+        "urn": pick("urn", "university registration number", "reg no", "registration no", "student id", "id").upper(),
+        "full_name": pick("full name", "student name", "name"),
+        "roll_number": pick("roll number", "roll no", "roll"),
+        "email": pick("email", "institutional email", "student email").lower(),
+        "branch_code": (pick("branch code", "branch", "department") or "CSE").upper(),
+        "division_name": (pick("division name", "division", "div", "section", "batch") or "A").upper(),
+        "semester": pick("semester", "sem") or "3",
+        "subject_code": pick("subject code", "course code", "sub code").upper(),
+        "subject_name": pick("subject name", "subject", "course name", "subject title"),
+    }
+
+@router.post("/offerings/import-csv")
+async def import_roster_csv(
+    file: UploadFile = File(...),
+    commit: bool = Query(False, description="False = preview & validate only; True = persist to database"),
+    default_subject_code: Optional[str] = Query(None),
+    default_subject_name: Optional[str] = Query(None),
+    default_branch_code: Optional[str] = Query(None),
+    default_division_name: Optional[str] = Query(None),
+    default_semester: Optional[int] = Query(None),
+    current_user: Profile = Depends(require_roles(["teacher", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Faculty CSV Roster Import with Preview & Duplicate/Validation Safeguards.
+    Supports pre-registered placeholder students that students later claim by URN/email.
+    """
+    teacher = get_or_create_teacher(current_user, db)
+    if not teacher and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Teacher profile not found")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty")
+
+    try:
+        text_content = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text_content = raw_bytes.decode("latin-1")
+
+    reader = csv.DictReader(io.StringIO(text_content))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV file is missing a header row")
+
+    dept = teacher.department if teacher and teacher.department else db.query(Department).first()
+    if not dept:
+        dept = Department(department_code="CSE", department_name="Department of Computer Science & Engineering")
+        db.add(dept)
+        db.flush()
+
+    seen_keys = set()
+    preview_rows = []
+    new_students = 0
+    existing_students = 0
+    already_enrolled = 0
+    duplicate_rows = 0
+    invalid_rows = 0
+    valid_count = 0
+    created_offerings = {}
+
+    for idx, raw_row in enumerate(reader, start=2):
+        row = _normalize_csv_row(raw_row)
+        urn = row["urn"]
+        full_name = row["full_name"]
+        roll_number = row["roll_number"]
+        email = row["email"]
+        branch_code = (row["branch_code"] or default_branch_code or "CSE").strip().upper()
+        division_name = (row["division_name"] or default_division_name or "A").strip().upper()
+        subject_code = (row["subject_code"] or default_subject_code or "").strip().upper()
+        subject_name = (row["subject_name"] or default_subject_name or subject_code).strip()
+
+        try:
+            semester = int(row["semester"]) if row["semester"] else int(default_semester or 3)
+        except ValueError:
+            semester = 0
+
+        # Validate required fields
+        if not urn or not full_name or not subject_code or semester <= 0:
+            invalid_rows += 1
+            reason_parts = []
+            if not urn:
+                reason_parts.append("Missing URN")
+            if not full_name:
+                reason_parts.append("Missing Name")
+            if not subject_code:
+                reason_parts.append("Missing Subject Code")
+            if semester <= 0:
+                reason_parts.append("Invalid Semester")
+            preview_rows.append({
+                "row_number": idx,
+                "urn": urn,
+                "full_name": full_name,
+                "roll_number": roll_number,
+                "branch_code": branch_code,
+                "division_name": division_name,
+                "semester": semester or row["semester"],
+                "subject_code": subject_code,
+                "subject_name": subject_name,
+                "status": "invalid",
+                "note": ", ".join(reason_parts),
+            })
+            continue
+
+        dedup_key = (urn, subject_code, branch_code, division_name, semester)
+        if dedup_key in seen_keys:
+            duplicate_rows += 1
+            preview_rows.append({
+                "row_number": idx,
+                "urn": urn,
+                "full_name": full_name,
+                "roll_number": roll_number,
+                "branch_code": branch_code,
+                "division_name": division_name,
+                "semester": semester,
+                "subject_code": subject_code,
+                "subject_name": subject_name,
+                "status": "duplicate",
+                "note": "Duplicate entry in CSV (skipped)",
+            })
+            continue
+        seen_keys.add(dedup_key)
+
+        # Check existing student by URN or email
+        student = db.query(Student).filter(Student.urn.ilike(urn)).first()
+        if not student and email:
+            prof = db.query(Profile).filter(Profile.email.ilike(email)).first()
+            if prof and prof.student:
+                student = prof.student
+
+        # Check if offering already exists & whether student is already enrolled
+        off_key = (subject_code, branch_code, division_name, semester)
+        existing_off = created_offerings.get(off_key)
+        if not existing_off:
+            existing_off = (
+                db.query(AcademicOffering)
+                .join(Subject, AcademicOffering.subject_id == Subject.id)
+                .join(Division, AcademicOffering.division_id == Division.id)
+                .join(Branch, Division.branch_id == Branch.id)
+                .filter(
+                    Subject.subject_code.ilike(subject_code),
+                    Branch.branch_code.ilike(branch_code),
+                    Division.division_name.ilike(division_name),
+                    AcademicOffering.semester == semester,
+                )
+                .first()
+            )
+            if existing_off:
+                created_offerings[off_key] = existing_off
+
+        if student and existing_off:
+            enr_exists = db.query(StudentEnrollment).filter(
+                StudentEnrollment.student_id == student.id,
+                StudentEnrollment.offering_id == existing_off.id
+            ).first()
+            if enr_exists:
+                already_enrolled += 1
+                preview_rows.append({
+                    "row_number": idx,
+                    "urn": urn,
+                    "full_name": full_name,
+                    "roll_number": roll_number,
+                    "branch_code": branch_code,
+                    "division_name": division_name,
+                    "semester": semester,
+                    "subject_code": subject_code,
+                    "subject_name": subject_name,
+                    "status": "already_enrolled",
+                    "note": "Already enrolled in this class",
+                })
+                continue
+
+        if student:
+            row_status = "existing_student"
+            row_note = "Matches existing account — will enroll"
+            existing_students += 1
+        else:
+            row_status = "new_student"
+            row_note = "New student — will pre-register (Face Scan Pending)"
+            new_students += 1
+        valid_count += 1
+
+        if commit:
+            # Resolve or create offering (assigning teacher)
+            if not existing_off:
+                existing_off = resolve_or_create_offering(
+                    db=db,
+                    dept=dept,
+                    branch_code=branch_code,
+                    course_name=branch_code,
+                    subject_code=subject_code,
+                    subject_name=subject_name or subject_code,
+                    division_name=division_name,
+                    semester=semester,
+                    academic_year="2026-2027",
+                )
+                created_offerings[off_key] = existing_off
+
+            if teacher:
+                assigned = db.query(TeacherOffering).filter(
+                    TeacherOffering.teacher_id == teacher.id,
+                    TeacherOffering.offering_id == existing_off.id
+                ).first()
+                if not assigned:
+                    db.add(TeacherOffering(teacher_id=teacher.id, offering_id=existing_off.id))
+                    db.flush()
+
+            # Create placeholder student if not yet registered
+            if not student:
+                placeholder_email = email if email and not db.query(Profile).filter(Profile.email.ilike(email)).first() else f"{urn.lower()}@pending.evolve.edu"
+                # Guarantee email uniqueness even if malformed URN collides
+                if db.query(Profile).filter(Profile.email.ilike(placeholder_email)).first():
+                    placeholder_email = f"{urn.lower()}_{secrets.token_hex(2)}@pending.evolve.edu"
+                new_prof = Profile(
+                    email=placeholder_email,
+                    password_hash=get_password_hash(secrets.token_urlsafe(16)),
+                    role="student",
+                    status="active",
+                )
+                db.add(new_prof)
+                db.flush()
+                student = Student(
+                    profile_id=new_prof.id,
+                    urn=urn,
+                    full_name=full_name,
+                    department_id=dept.id,
+                    division_id=existing_off.division_id,
+                    academic_year="2026-2027",
+                    semester=semester,
+                    roll_number=roll_number or None,
+                    status="active",
+                )
+                db.add(student)
+                db.flush()
+
+            existing_enr = db.query(StudentEnrollment).filter(
+                StudentEnrollment.student_id == student.id,
+                StudentEnrollment.offering_id == existing_off.id
+            ).first()
+            if not existing_enr:
+                db.add(StudentEnrollment(
+                    student_id=student.id,
+                    offering_id=existing_off.id,
+                    status="enrolled",
+                ))
+                db.flush()
+
+        preview_rows.append({
+            "row_number": idx,
+            "urn": urn,
+            "full_name": full_name,
+            "roll_number": roll_number,
+            "branch_code": branch_code,
+            "division_name": division_name,
+            "semester": semester,
+            "subject_code": subject_code,
+            "subject_name": subject_name,
+            "status": row_status,
+            "note": row_note,
+        })
+
+    if commit:
+        db.commit()
+
+    return {
+        "mode": "committed" if commit else "preview",
+        "total_rows": len(preview_rows),
+        "valid_count": valid_count,
+        "new_students": new_students,
+        "existing_students": existing_students,
+        "already_enrolled": already_enrolled,
+        "duplicate_rows": duplicate_rows,
+        "invalid_rows": invalid_rows,
+        "rows": preview_rows[:200],
+    }
 
 @router.delete("/offerings/{offering_id}")
 def remove_teacher_offering(
@@ -421,24 +808,22 @@ def get_offering_student_roster(
     ).all()
     student_ids = set(e.student_id for e in enrollments)
 
-    # 2. Union all active students in matching division and auto-backfill enrollments
+    # 2. Union active students in the SAME branch, division & semester and auto-backfill enrollments
     if offering.division:
         off_div_name = offering.division.division_name
         off_sem = offering.semester or offering.division.semester or 3
         matching_div_ids = [
             d.id for d in db.query(Division.id).filter(
+                Division.branch_id == offering.division.branch_id,
                 Division.division_name.ilike(off_div_name),
-                (Division.semester == off_sem) | (Division.semester.is_(None)) | (Division.semester == 0)
+                Division.semester == off_sem
             ).all()
         ]
         if offering.division_id not in matching_div_ids:
             matching_div_ids.append(offering.division_id)
         div_students = db.query(Student).filter(
             Student.status == "active",
-            (Student.division_id.in_(matching_div_ids)) | (
-                ((Student.semester == off_sem) | (Student.semester.is_(None))) &
-                Student.division.has(Division.division_name.ilike(off_div_name))
-            )
+            Student.division_id.in_(matching_div_ids)
         ).all()
         for ds in div_students:
             student_ids.add(ds.id)
@@ -507,6 +892,12 @@ def get_offering_student_roster(
             pct = None
             is_at_risk = False
 
+        has_face_enrolled = db.query(StudentFaceEmbedding.id).filter(
+            StudentFaceEmbedding.student_id == s.id,
+            StudentFaceEmbedding.active == True
+        ).first() is not None
+        is_claimed = not (s.profile and s.profile.email.lower().endswith("@pending.evolve.edu"))
+
         roster_list.append({
             "student_id": s.id,
             "urn": s.urn,
@@ -516,6 +907,8 @@ def get_offering_student_roster(
             "attended_classes": attended,
             "attendance_percentage": pct,
             "is_at_risk": is_at_risk,
+            "has_face_enrolled": has_face_enrolled,
+            "is_claimed": is_claimed,
             "status": s.status
         })
 

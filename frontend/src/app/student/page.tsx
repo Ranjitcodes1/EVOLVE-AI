@@ -48,6 +48,11 @@ export default function StudentDashboard() {
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  // Join class by teacher-issued code
+  const [joinCodeInput, setJoinCodeInput] = useState("");
+  const [joiningClass, setJoiningClass] = useState(false);
+  const [joinMessage, setJoinMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
   // Selected subject for detailed day-by-day heatmap & verified roll-call history
   const [selectedSubjectCode, setSelectedSubjectCode] = useState<string | null>(null);
   const [showSimulation, setShowSimulation] = useState(false);
@@ -69,8 +74,14 @@ export default function StudentDashboard() {
   const fetchAttendance = async (silent = false) => {
     if (!silent) setIsRefreshing(true);
     try {
-      const attendanceRes = await api.getStudentAttendance();
+      const [attendanceRes, profileRes] = await Promise.all([
+        api.getStudentAttendance(),
+        api.getStudentProfile().catch(() => null),
+      ]);
       setData(attendanceRes);
+      if (profileRes) {
+        setProfile(profileRes);
+      }
       try {
         sessionStorage.setItem("snapclass_student_cache", JSON.stringify(attendanceRes));
       } catch {}
@@ -84,6 +95,33 @@ export default function StudentDashboard() {
       setIsRefreshing(false);
     }
   };
+
+  const handleJoinClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = joinCodeInput.trim().toUpperCase();
+    if (!trimmed) return;
+    setJoiningClass(true);
+    setJoinMessage(null);
+    try {
+      const res = await api.joinClassByCode(trimmed);
+      setJoinMessage({ type: "success", text: res.message });
+      setJoinCodeInput("");
+      await fetchAttendance(true);
+    } catch (err: any) {
+      setJoinMessage({ type: "error", text: err.message || "Invalid or expired join code" });
+    } finally {
+      setJoiningClass(false);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const joinParam = params.get("join");
+    if (joinParam) {
+      setJoinCodeInput(joinParam.trim().toUpperCase());
+    }
+  }, []);
 
   useEffect(() => {
     if (!user || user.role !== "student") return;
@@ -201,6 +239,12 @@ export default function StudentDashboard() {
             </h1>
             <p className="text-xs text-slate-600 font-mono mt-1 font-semibold flex flex-wrap items-center gap-2">
               <span>URN: <strong className="text-slate-900 font-bold">{data.urn}</strong></span>
+              {profile?.branch_code && (
+                <>
+                  <span>•</span>
+                  <span>Branch: <strong className="text-slate-900 font-bold">{profile.branch_code}</strong></span>
+                </>
+              )}
               <span>•</span>
               <span>Division: <strong className="text-slate-900 font-bold">{data.division_name || profile?.division_name || "A"}</strong></span>
               <span>•</span>
@@ -214,21 +258,51 @@ export default function StudentDashboard() {
             </p>
           </div>
 
-          {/* Clean Smart ID Status (No Internal ML Jargon) */}
-          <div className="flex items-center gap-3">
-            <div className="p-3 rounded-xl bg-white border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] flex items-center gap-2.5">
-              <div className="h-8 w-8 rounded-lg bg-emerald-100 border border-slate-900 text-emerald-800 flex items-center justify-center shadow-[1px_1px_0_#0d0d0d]">
-                <ShieldCheck className="h-4 w-4 stroke-[2.5]" />
+          {/* Real Smart ID & Biometric Enrollment Status */}
+          <div className="flex items-center gap-3 flex-wrap">
+            {profile?.has_face_enrolled === false ? (
+              <Link
+                href="/register?mode=update"
+                className="p-3 rounded-xl bg-amber-50 hover:bg-amber-100 border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] flex items-center gap-2.5 transition"
+                title="Face biometric not enrolled yet — click to complete scan"
+              >
+                <div className="h-8 w-8 rounded-lg bg-amber-200 border border-slate-900 text-amber-900 flex items-center justify-center shadow-[1px_1px_0_#0d0d0d]">
+                  <AlertTriangle className="h-4 w-4 stroke-[2.5]" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-black text-slate-900 uppercase tracking-wider">
+                    Smart ID Badge
+                  </p>
+                  <p className="text-[10px] text-amber-800 font-black flex items-center gap-1">
+                    Face Scan Needed →
+                  </p>
+                </div>
+              </Link>
+            ) : (
+              <div className="p-3 rounded-xl bg-white border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] flex items-center gap-2.5">
+                <div className={`h-8 w-8 rounded-lg border border-slate-900 flex items-center justify-center shadow-[1px_1px_0_#0d0d0d] ${
+                  profile?.has_face_enrolled
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-slate-100 text-slate-500"
+                }`}>
+                  <ShieldCheck className="h-4 w-4 stroke-[2.5]" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-black text-slate-900 uppercase tracking-wider">
+                    Smart ID Badge
+                  </p>
+                  {profile?.has_face_enrolled ? (
+                    <p className="text-[10px] text-emerald-700 font-black flex items-center gap-1">
+                      <Check className="w-3 h-3 stroke-[3]" /> Face ID Verified
+                    </p>
+                  ) : (
+                    <p className="text-[10px] text-slate-500 font-bold">
+                      Checking status...
+                    </p>
+                  )}
+                </div>
               </div>
-              <div>
-                <p className="text-[11px] font-black text-slate-900 uppercase tracking-wider">
-                  Smart ID Badge
-                </p>
-                <p className="text-[10px] text-emerald-700 font-black flex items-center gap-1">
-                  <Check className="w-3 h-3 stroke-[3]" /> Face ID Verified
-                </p>
-              </div>
-            </div>
+            )}
 
             <Link
               href="/register?mode=update"
@@ -236,7 +310,7 @@ export default function StudentDashboard() {
               title="Update reference face portrait & smart ID badge"
             >
               <Camera className="h-3.5 w-3.5 text-rose-500" />
-              <span className="hidden sm:inline">Update Photo</span>
+              <span className="hidden sm:inline">{profile?.has_face_enrolled === false ? "Enroll Photo" : "Update Photo"}</span>
             </Link>
 
             <button
@@ -258,6 +332,32 @@ export default function StudentDashboard() {
             </button>
           </div>
         </div>
+
+        {/* MISSING FACE BIOMETRIC WARNING BANNER */}
+        {profile?.has_face_enrolled === false && (
+          <div className="p-4 sm:p-5 rounded-2xl bg-amber-50 border-2 border-slate-900 shadow-[3px_3px_0_#0d0d0d] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="h-9 w-9 rounded-xl bg-amber-200 border-2 border-slate-900 flex items-center justify-center shrink-0">
+                <Camera className="h-4 w-4 text-slate-900" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">
+                  Complete your Face ID scan to be marked present automatically
+                </h3>
+                <p className="text-xs text-slate-700 font-medium mt-0.5">
+                  No active biometric portrait is linked to your account yet. Upload or capture a clear selfie so your faculty&apos;s classroom roll-call can recognize you.
+                </p>
+              </div>
+            </div>
+            <Link
+              href="/register?mode=update"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs uppercase tracking-wider border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] shrink-0 transition active:translate-y-0.5"
+            >
+              <span>Complete Face Scan</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+        )}
 
         {/* 2. OVERALL ACADEMIC SUMMARY METRICS */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -307,7 +407,7 @@ export default function StudentDashboard() {
                 {data.subject_summaries.length}
               </span>
               <p className="text-xs text-slate-500 font-bold mt-0.5">
-                Division {profile?.division_name || "A"} • Semester {profile?.semester || 3}
+                Division {data.division_name || profile?.division_name || "A"} • Semester {data.semester || profile?.semester || 3}
               </p>
             </div>
             <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-300 w-fit">
@@ -356,7 +456,7 @@ export default function StudentDashboard() {
 
         {/* 3. SUBJECT-WISE BREAKDOWN CARDS (CLICK TO OPEN HEATMAP) */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between border-b-2 border-slate-900 pb-2">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b-2 border-slate-900 pb-3">
             <div>
               <h2 className="text-base font-black text-slate-900 tracking-tight flex items-center gap-2">
                 <BookOpen className="h-4 w-4 text-rose-600 stroke-[2.5]" />
@@ -366,10 +466,47 @@ export default function StudentDashboard() {
                 Click any subject card below to view its daily attendance heatmap and lecture verification log.
               </p>
             </div>
-            <span className="text-xs font-bold text-slate-500">
-              {data.subject_summaries.length} Courses
-            </span>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <form onSubmit={handleJoinClass} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={joinCodeInput}
+                  onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                  placeholder="Enter join code (e.g. CS401-7K2M)"
+                  className="px-2.5 py-1.5 rounded-lg border-2 border-slate-900 bg-white text-xs font-mono font-bold uppercase text-slate-900 placeholder:text-slate-400 shadow-[1.5px_1.5px_0_#0d0d0d] w-48 sm:w-56"
+                />
+                <button
+                  type="submit"
+                  disabled={joiningClass || !joinCodeInput.trim()}
+                  className="px-3 py-1.5 rounded-lg border-2 border-slate-900 bg-rose-500 hover:bg-rose-600 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider shadow-[1.5px_1.5px_0_#0d0d0d] transition active:translate-y-0.5"
+                >
+                  {joiningClass ? "Joining..." : "Join Class"}
+                </button>
+              </form>
+              <span className="text-xs font-bold text-slate-500">
+                {data.subject_summaries.length} Courses
+              </span>
+            </div>
           </div>
+
+          {joinMessage && (
+            <div
+              className={`p-2.5 rounded-xl border-2 border-slate-900 text-xs font-bold flex items-center justify-between shadow-[2px_2px_0_#0d0d0d] ${
+                joinMessage.type === "success"
+                  ? "bg-emerald-100 text-emerald-900"
+                  : "bg-red-100 text-red-900"
+              }`}
+            >
+              <span>{joinMessage.text}</span>
+              <button
+                type="button"
+                onClick={() => setJoinMessage(null)}
+                className="text-xs font-black px-1.5 hover:opacity-70"
+              >
+                ✕
+              </button>
+            </div>
+          )}
 
           {data.subject_summaries.length === 0 ? (
             <div className="p-8 sm:p-10 rounded-2xl bg-white border-2 border-slate-900 text-center shadow-[3.5px_3.5px_0_#0d0d0d] space-y-2">

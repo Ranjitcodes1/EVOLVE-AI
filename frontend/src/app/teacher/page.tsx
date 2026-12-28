@@ -22,12 +22,20 @@ import {
   Plus,
   X,
   Trash2,
+  Copy,
+  Check,
+  RefreshCw,
+  Lock,
+  Unlock,
+  Upload,
+  QrCode,
 } from "lucide-react";
 import {
   api,
   TeacherOffering,
   AttendanceSessionSummary,
   OfferingRosterResponse,
+  CsvImportResult,
 } from "@/lib/api";
 
 export default function TeacherDashboard() {
@@ -128,6 +136,100 @@ export default function TeacherDashboard() {
   };
 
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
+  const [rotatingCodeId, setRotatingCodeId] = useState<string | null>(null);
+  const [lockingCodeId, setLockingCodeId] = useState<string | null>(null);
+  const [qrOffering, setQrOffering] = useState<TeacherOffering | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  // CSV Roster Import Modal State
+  const [showCsvModal, setShowCsvModal] = useState(false);
+  const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvPreview, setCsvPreview] = useState<CsvImportResult | null>(null);
+  const [csvLoading, setCsvLoading] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+
+  const handleToggleJoinLock = async (off: TeacherOffering) => {
+    setLockingCodeId(off.offering_id);
+    try {
+      const nextLocked = !off.join_code_locked;
+      const res = await api.toggleJoinCodeLock(off.offering_id, nextLocked);
+      setOfferings((prev) =>
+        prev.map((o) =>
+          o.offering_id === off.offering_id ? { ...o, join_code_locked: res.join_code_locked } : o
+        )
+      );
+      if (qrOffering?.offering_id === off.offering_id) {
+        setQrOffering({ ...qrOffering, join_code_locked: res.join_code_locked });
+      }
+    } catch (err: any) {
+      alert(err.message || "Failed to update join code lock");
+    } finally {
+      setLockingCodeId(null);
+    }
+  };
+
+  const handleCsvFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCsvFile(file);
+    setCsvError(null);
+    setCsvPreview(null);
+    setCsvLoading(true);
+    try {
+      const preview = await api.importRosterCsv(file, false);
+      setCsvPreview(preview);
+    } catch (err: any) {
+      setCsvError(err.message || "Failed to parse CSV file");
+    } finally {
+      setCsvLoading(false);
+    }
+  };
+
+  const handleCommitCsvImport = async () => {
+    if (!csvFile) return;
+    setCsvLoading(true);
+    setCsvError(null);
+    try {
+      const result = await api.importRosterCsv(csvFile, true);
+      setCsvPreview(result);
+      const updatedOfferings = await api.getTeacherOfferings();
+      setOfferings(updatedOfferings);
+      if (selectedOfferingId) {
+        const updatedRoster = await api.getOfferingRoster(selectedOfferingId);
+        setRosterData(updatedRoster);
+      } else if (updatedOfferings.length > 0) {
+        setSelectedOfferingId(updatedOfferings[0].offering_id);
+      }
+    } catch (err: any) {
+      setCsvError(err.message || "Failed to import roster");
+    } finally {
+      setCsvLoading(false);
+    }
+  };
+
+  const handleCopyJoinCode = (offeringId: string, code: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    setCopiedCodeId(offeringId);
+    setTimeout(() => setCopiedCodeId((prev) => (prev === offeringId ? null : prev)), 1800);
+  };
+
+  const handleRegenerateJoinCode = async (offeringId: string) => {
+    setRotatingCodeId(offeringId);
+    try {
+      const res = await api.regenerateJoinCode(offeringId);
+      setOfferings((prev) =>
+        prev.map((o) => (o.offering_id === offeringId ? { ...o, join_code: res.join_code } : o))
+      );
+    } catch (err: any) {
+      alert(err.message || "Failed to regenerate join code");
+    } finally {
+      setRotatingCodeId(null);
+    }
+  };
+
   const handleRemoveOffering = async (offeringId: string, code: string, name: string) => {
     if (!confirm(`Are you sure you want to remove "${code} - ${name}" from your active teaching portfolio?`)) {
       return;
@@ -296,10 +398,23 @@ export default function TeacherDashboard() {
                 <BookOpen className="h-4 w-4 text-amber-600 stroke-[2.5]" />
                 Assigned Courses & Division Batches
               </h2>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <span className="text-xs font-bold text-slate-500">
                   {offerings.length} Active Offerings
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCsvModal(true);
+                    setCsvError(null);
+                    setCsvPreview(null);
+                    setCsvFile(null);
+                  }}
+                  className="px-3 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-black text-xs uppercase tracking-wider border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d] flex items-center gap-1.5 transition active:translate-y-0.5"
+                >
+                  <Upload className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Import CSV</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowAddModal(true)}
@@ -310,6 +425,157 @@ export default function TeacherDashboard() {
                 </button>
               </div>
             </div>
+
+            {/* CSV Roster Import Modal */}
+            {showCsvModal && (
+              <div className="p-4 sm:p-5 rounded-2xl bg-white border-2 border-slate-900 shadow-[4px_4px_0_#0d0d0d] space-y-4">
+                <div className="flex items-center justify-between border-b-2 border-slate-200 pb-2.5">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                      Bulk Import Class Roster (CSV)
+                    </h3>
+                    <p className="text-[11px] text-slate-500 font-medium">
+                      Upload a CSV with <span className="font-mono font-bold">urn, full_name, roll_number, branch_code, division_name, semester, subject_code, subject_name</span>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCsvModal(false)}
+                    className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-900 flex items-center justify-center text-xs font-black hover:bg-rose-100"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={handleCsvFileSelect}
+                    className="text-xs font-bold text-slate-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-2 file:border-slate-900 file:text-xs file:font-black file:bg-amber-100 file:text-slate-900 hover:file:bg-amber-200 cursor-pointer"
+                  />
+                  <a
+                    href={api.getCsvTemplateUrl()}
+                    download="evolve_roster_template.csv"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border-2 border-slate-900 bg-slate-50 hover:bg-slate-100 text-[11px] font-black text-slate-900 shadow-[1.5px_1.5px_0_#0d0d0d] shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Sample CSV Template
+                  </a>
+                </div>
+
+                {csvError && (
+                  <div className="p-2.5 rounded-lg bg-red-100 border border-red-400 text-red-900 text-xs font-bold">
+                    {csvError}
+                  </div>
+                )}
+
+                {csvLoading && (
+                  <p className="text-xs font-bold text-slate-600 animate-pulse">
+                    Processing CSV roster...
+                  </p>
+                )}
+
+                {csvPreview && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-[11px]">
+                      <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-300">
+                        <p className="font-black text-emerald-800 text-base">{csvPreview.valid_count}</p>
+                        <p className="font-bold text-emerald-700">Valid</p>
+                      </div>
+                      <div className="p-2 rounded-lg bg-blue-50 border border-blue-300">
+                        <p className="font-black text-blue-800 text-base">{csvPreview.new_students}</p>
+                        <p className="font-bold text-blue-700">New (Pre-reg)</p>
+                      </div>
+                      <div className="p-2 rounded-lg bg-slate-100 border border-slate-300">
+                        <p className="font-black text-slate-800 text-base">{csvPreview.already_enrolled}</p>
+                        <p className="font-bold text-slate-600">Already In</p>
+                      </div>
+                      <div className="p-2 rounded-lg bg-amber-50 border border-amber-300">
+                        <p className="font-black text-amber-800 text-base">{csvPreview.duplicate_rows}</p>
+                        <p className="font-bold text-amber-700">Duplicates</p>
+                      </div>
+                      <div className="p-2 rounded-lg bg-rose-50 border border-rose-300">
+                        <p className="font-black text-rose-800 text-base">{csvPreview.invalid_rows}</p>
+                        <p className="font-bold text-rose-700">Invalid</p>
+                      </div>
+                    </div>
+
+                    <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-300">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-100 sticky top-0 text-[10px] uppercase font-black text-slate-600">
+                          <tr>
+                            <th className="py-1.5 px-2.5">Row</th>
+                            <th className="py-1.5 px-2.5">URN</th>
+                            <th className="py-1.5 px-2.5">Name</th>
+                            <th className="py-1.5 px-2.5">Subject / Div</th>
+                            <th className="py-1.5 px-2.5">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {csvPreview.rows.map((r) => (
+                            <tr key={`${r.row_number}-${r.urn}`}>
+                              <td className="py-1.5 px-2.5 font-mono text-slate-500">#{r.row_number}</td>
+                              <td className="py-1.5 px-2.5 font-mono font-bold text-slate-900">{r.urn || "—"}</td>
+                              <td className="py-1.5 px-2.5 font-bold text-slate-900">{r.full_name || "—"}</td>
+                              <td className="py-1.5 px-2.5 font-mono text-slate-600">
+                                {r.subject_code || "—"} • {r.branch_code} {r.division_name} S{r.semester}
+                              </td>
+                              <td className="py-1.5 px-2.5">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-black text-[10px] ${
+                                    r.status === "new_student"
+                                      ? "bg-blue-100 text-blue-800"
+                                      : r.status === "existing_student"
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : r.status === "already_enrolled"
+                                      ? "bg-slate-200 text-slate-700"
+                                      : r.status === "duplicate"
+                                      ? "bg-amber-100 text-amber-800"
+                                      : "bg-rose-100 text-rose-800"
+                                  }`}
+                                  title={r.note}
+                                >
+                                  {r.status.replace("_", " ")}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] font-bold text-slate-600">
+                        {csvPreview.mode === "committed"
+                          ? "✅ Import complete! New students show 'Face Scan Pending' until they complete selfie enrollment."
+                          : "Preview only — nothing has been saved yet."}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowCsvModal(false)}
+                          className="px-3 py-1.5 rounded-lg border-2 border-slate-900 bg-white text-xs font-black"
+                        >
+                          {csvPreview.mode === "committed" ? "Done" : "Cancel"}
+                        </button>
+                        {csvPreview.mode === "preview" && csvPreview.valid_count > 0 && (
+                          <button
+                            type="button"
+                            disabled={csvLoading}
+                            onClick={handleCommitCsvImport}
+                            className="px-4 py-1.5 rounded-lg border-2 border-slate-900 bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black uppercase tracking-wider shadow-[2px_2px_0_#0d0d0d]"
+                          >
+                            Confirm & Import ({csvPreview.valid_count})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Quick Add Offering Modal */}
             {showAddModal && (
@@ -480,6 +746,78 @@ export default function TeacherDashboard() {
                       <Users className="h-3.5 w-3.5 text-slate-400" />
                       <span>{off.enrolled_students_count} Students Enrolled</span>
                     </p>
+
+                    {off.join_code && (
+                      <div className={`mt-3 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border ${
+                        off.join_code_locked
+                          ? "bg-rose-50 border-rose-300"
+                          : "bg-slate-50 border-slate-300"
+                      }`}>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                            {off.join_code_locked ? "Locked" : "Code"}
+                          </span>
+                          <span className={`font-mono text-xs font-black tracking-wide truncate ${
+                            off.join_code_locked ? "text-rose-700 line-through" : "text-slate-900"
+                          }`}>
+                            {off.join_code}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyJoinCode(off.offering_id, off.join_code!)}
+                            className="p-1 rounded hover:bg-amber-100 text-slate-600 hover:text-slate-900 transition"
+                            title="Copy join code for students"
+                          >
+                            {copiedCodeId === off.offering_id ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQrOffering(off);
+                              setCopiedLink(false);
+                            }}
+                            className="p-1 rounded hover:bg-amber-100 text-slate-600 hover:text-slate-900 transition"
+                            title="Show QR code & invite link"
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleJoinLock(off)}
+                            disabled={lockingCodeId === off.offering_id}
+                            className={`p-1 rounded transition ${
+                              off.join_code_locked
+                                ? "bg-rose-100 text-rose-700 hover:bg-rose-200"
+                                : "hover:bg-amber-100 text-slate-600 hover:text-slate-900"
+                            }`}
+                            title={off.join_code_locked ? "Unlock join code" : "Lock enrollment code"}
+                          >
+                            {off.join_code_locked ? (
+                              <Lock className="w-3.5 h-3.5" />
+                            ) : (
+                              <Unlock className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRegenerateJoinCode(off.offering_id)}
+                            disabled={rotatingCodeId === off.offering_id}
+                            className="p-1 rounded hover:bg-amber-100 text-slate-600 hover:text-slate-900 transition"
+                            title="Generate a new join code"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${rotatingCodeId === off.offering_id ? "animate-spin" : ""}`}
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-5 pt-3.5 border-t border-slate-200 flex items-center justify-between">
@@ -764,7 +1102,21 @@ export default function TeacherDashboard() {
                             {st.roll_number}
                           </td>
                           <td className="py-3 px-4">
-                            <p className="font-black text-slate-900">{st.full_name}</p>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="font-black text-slate-900">{st.full_name}</p>
+                              {st.has_face_enrolled === false ? (
+                                <span
+                                  className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-black uppercase tracking-wider"
+                                  title={st.is_claimed === false ? "Imported via CSV — student has not registered/scanned face yet" : "Student has not enrolled their Face ID photo yet"}
+                                >
+                                  {st.is_claimed === false ? "Unclaimed • Face Pending" : "Face Scan Pending"}
+                                </span>
+                              ) : st.has_face_enrolled === true ? (
+                                <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-[9px] font-black uppercase tracking-wider">
+                                  Face Ready
+                                </span>
+                              ) : null}
+                            </div>
                             <p className="text-[10px] text-slate-400 font-mono">{st.urn}</p>
                           </td>
                           <td className="py-3 px-4 font-bold text-slate-700">
@@ -835,6 +1187,61 @@ export default function TeacherDashboard() {
           )}
         </div>
       </div>
+      {/* QR CODE & SHAREABLE INVITE LINK MODAL */}
+      {qrOffering && qrOffering.join_code && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setQrOffering(null)}
+        >
+          <div
+            className="bg-white rounded-2xl border-2 border-slate-900 shadow-[6px_6px_0_#0d0d0d] max-w-sm w-full p-6 space-y-4 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-mono font-black text-xs px-2 py-0.5 rounded bg-amber-100 border border-slate-900">
+                {qrOffering.subject_code} • Div {qrOffering.division_name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setQrOffering(null)}
+                className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-900 text-xs font-black hover:bg-rose-100"
+              >
+                ✕
+              </button>
+            </div>
+            <div>
+              <h3 className="text-lg font-black text-slate-900">{qrOffering.subject_name}</h3>
+              <p className="text-xs text-slate-500 font-medium mt-0.5">
+                Project this QR code or share the join code with your class.
+              </p>
+            </div>
+            <div className="flex justify-center p-3 bg-slate-50 rounded-xl border-2 border-slate-900">
+              <img
+                src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
+                  `${typeof window !== "undefined" ? window.location.origin : ""}/student?join=${qrOffering.join_code}`
+                )}`}
+                alt={`Join code QR for ${qrOffering.join_code}`}
+                className="w-48 h-48 rounded-lg"
+              />
+            </div>
+            <div className="p-2.5 rounded-xl bg-amber-50 border-2 border-slate-900 font-mono text-xl font-black tracking-widest text-slate-900">
+              {qrOffering.join_code}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const inviteUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/student?join=${qrOffering.join_code}`;
+                navigator.clipboard?.writeText(inviteUrl).catch(() => {});
+                setCopiedLink(true);
+                setTimeout(() => setCopiedLink(false), 1800);
+              }}
+              className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black uppercase tracking-wider border-2 border-slate-900 shadow-[2px_2px_0_#0d0d0d]"
+            >
+              {copiedLink ? "✓ Invite Link Copied!" : "Copy Shareable Invite Link"}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

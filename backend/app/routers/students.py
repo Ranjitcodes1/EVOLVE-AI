@@ -12,7 +12,7 @@ from app.models.user import Profile, Student
 from app.models.academic import Department, Branch, Division, AcademicOffering, StudentEnrollment, TeacherOffering
 from app.models.biometric import StudentFaceEmbedding
 from app.models.attendance import AttendanceRecord, AttendanceSession
-from app.schemas.student import StudentRegisterRequest, StudentResponse
+from app.schemas.student import StudentRegisterRequest, StudentResponse, JoinClassRequest
 from app.schemas.attendance import (
     StudentAttendanceDashboardResponse,
     StudentSubjectAttendanceSummary,
@@ -26,76 +26,129 @@ router = APIRouter(prefix="/students", tags=["Students"])
 
 @router.post("/register", response_model=StudentResponse)
 def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_db)):
-    # Check email uniqueness
-    if db.query(Profile).filter(Profile.email == payload.email).first():
-        raise HTTPException(status_code=400, detail="Institutional email is already registered")
+    clean_email = (payload.email or "").strip().lower()
+    clean_urn = (payload.urn or "").strip().upper()
 
-    # Check URN uniqueness
-    if db.query(Student).filter(Student.urn == payload.urn).first():
-        raise HTTPException(status_code=400, detail="URN (University Registration Number) is already registered")
+    # Check if this URN already exists (e.g., pre-registered via Faculty CSV Roster Import)
+    existing_student = db.query(Student).filter(Student.urn.ilike(clean_urn)).first()
+    is_claiming = False
+    if existing_student:
+        existing_prof = existing_student.profile
+        if existing_prof and existing_prof.email.lower().endswith("@pending.evolve.edu"):
+            # Allow student to claim their pre-registered CSV roster profile!
+            email_conflict = db.query(Profile).filter(
+                Profile.email.ilike(clean_email),
+                Profile.id != existing_prof.id
+            ).first()
+            if email_conflict:
+                raise HTTPException(status_code=400, detail="Institutional email is already registered")
+            is_claiming = True
+        else:
+            raise HTTPException(status_code=400, detail="URN (University Registration Number) is already registered")
+    else:
+        if db.query(Profile).filter(Profile.email.ilike(clean_email)).first():
+            raise HTTPException(status_code=400, detail="Institutional email is already registered")
 
-    # Resolve or create division
+    # Resolve or create Department -> Branch -> Division using the FULL scoped key (no cross-branch mixing)
+    raw_dept = (payload.department_code or "CSE").strip()
+    norm_dept = raw_dept.upper()
+    if norm_dept in ["COMPUTER SCIENCE", "COMPUTER SCIENCE & ENGINEERING", "COMP", "CS", "CSE"]:
+        dept_code = "CSE"
+        dept_name = "Department of Computer Science & Engineering"
+    else:
+        dept_code = norm_dept
+        dept_name = f"{raw_dept} Department"
+
+    dept = db.query(Department).filter(Department.department_code.ilike(dept_code)).first()
+    if not dept:
+        dept = Department(department_code=dept_code, department_name=dept_name)
+        db.add(dept)
+        db.flush()
+
+    target_branch = (payload.branch_code or dept_code).strip().upper()
+    branch = db.query(Branch).filter(
+        Branch.department_id == dept.id,
+        Branch.branch_code.ilike(target_branch)
+    ).first()
+    if not branch:
+        branch = db.query(Branch).filter(Branch.branch_code.ilike(target_branch)).first()
+    if not branch:
+        branch = Branch(
+            department_id=dept.id,
+            branch_code=target_branch,
+            branch_name="Computer Science & Engineering" if target_branch == "CSE" else f"{target_branch} Engineering"
+        )
+        db.add(branch)
+        db.flush()
+
+    target_div_name = (payload.division_name or "A").strip().upper()
+    target_sem = payload.semester or 3
+    target_year = (payload.academic_year or "2026-2027").strip()
+
     division = db.query(Division).filter(
-        Division.division_name == payload.division_name,
-        Division.semester == payload.semester
+        Division.branch_id == branch.id,
+        Division.division_name.ilike(target_div_name),
+        Division.semester == target_sem,
+        Division.academic_year == target_year
     ).first()
     if not division:
-        dept = db.query(Department).first()
-        if not dept:
-            dept = Department(department_code=payload.department_code or "CSE", department_name="Department of Computer Science & Engineering")
-            db.add(dept)
-            db.flush()
-        b_code = payload.branch_code or "CSE"
-        branch = db.query(Branch).filter(Branch.department_id == dept.id, Branch.branch_code == b_code).first()
-        if not branch:
-            branch = Branch(department_id=dept.id, branch_code=b_code, branch_name="Computer Science & Engineering")
-            db.add(branch)
-            db.flush()
         division = Division(
             branch_id=branch.id,
-            division_name=payload.division_name or "A",
-            academic_year=payload.academic_year or "2026-2027",
-            semester=payload.semester or 3
+            division_name=target_div_name,
+            academic_year=target_year,
+            semester=target_sem
         )
         db.add(division)
         db.flush()
 
-    # Create profile
-    profile = Profile(
-        email=payload.email,
-        password_hash=get_password_hash(payload.password),
-        role="student",
-        status="active"
-    )
-    db.add(profile)
-    db.flush()
+    if is_claiming and existing_student is not None:
+        profile = existing_student.profile
+        profile.email = clean_email
+        profile.password_hash = get_password_hash(payload.password)
+        profile.status = "active"
+        student = existing_student
+        student.full_name = payload.full_name
+        student.department_id = student.department_id or dept.id
+        student.division_id = student.division_id or division.id
+        student.academic_year = student.academic_year or target_year
+        student.semester = student.semester or target_sem
+        if payload.roll_number:
+            student.roll_number = payload.roll_number
+        db.flush()
+    else:
+        # Create profile
+        profile = Profile(
+            email=clean_email,
+            password_hash=get_password_hash(payload.password),
+            role="student",
+            status="active"
+        )
+        db.add(profile)
+        db.flush()
 
-    # Create student
-    student = Student(
-        profile_id=profile.id,
-        urn=payload.urn,
-        full_name=payload.full_name,
-        division_id=division.id if division else None,
-        academic_year=payload.academic_year,
-        semester=payload.semester,
-        roll_number=payload.roll_number,
-        status="active"
-    )
-    db.add(student)
-    db.flush()
+        # Create student
+        student = Student(
+            profile_id=profile.id,
+            urn=clean_urn,
+            full_name=payload.full_name,
+            department_id=dept.id,
+            division_id=division.id,
+            academic_year=target_year,
+            semester=target_sem,
+            roll_number=payload.roll_number,
+            status="active"
+        )
+        db.add(student)
+        db.flush()
 
     # Auto-enroll ONLY into offerings actively chosen by a teacher for the exact same branch, division & semester
-    target_branch = (payload.branch_code or "CSE").strip().upper()
-    target_div_name = (payload.division_name or "A").strip().upper()
-    target_sem = payload.semester or 3
-
     offerings = (
         db.query(AcademicOffering)
         .join(TeacherOffering, TeacherOffering.offering_id == AcademicOffering.id)
         .join(Division, AcademicOffering.division_id == Division.id)
         .join(Branch, Division.branch_id == Branch.id)
         .filter(
-            Branch.branch_code.ilike(target_branch),
+            Branch.id == branch.id,
             Division.division_name.ilike(target_div_name),
             AcademicOffering.semester == target_sem,
         )
@@ -103,7 +156,12 @@ def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_
         .all()
     )
     for off in offerings:
-        db.add(StudentEnrollment(student_id=student.id, offering_id=off.id, status="enrolled"))
+        existing_enr = db.query(StudentEnrollment).filter(
+            StudentEnrollment.student_id == student.id,
+            StudentEnrollment.offering_id == off.id
+        ).first()
+        if not existing_enr:
+            db.add(StudentEnrollment(student_id=student.id, offering_id=off.id, status="enrolled"))
 
     db.commit()
     db.refresh(student)
@@ -114,7 +172,8 @@ def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_
         urn=student.urn,
         full_name=student.full_name,
         email=profile.email,
-        division_name=division.division_name if division else None,
+        branch_code=branch.branch_code,
+        division_name=division.division_name,
         semester=student.semester,
         academic_year=student.academic_year,
         roll_number=student.roll_number,
@@ -122,6 +181,60 @@ def register_student(payload: StudentRegisterRequest, db: Session = Depends(get_
         has_face_enrolled=False,
         created_at=student.created_at
     )
+
+@router.post("/join")
+def join_class_by_code(
+    payload: JoinClassRequest,
+    current_user: Profile = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Teacher-led self-enrollment: join a specific class offering using its unique join code."""
+    student = db.query(Student).filter(Student.profile_id == current_user.id).first()
+    if not student:
+        raise HTTPException(status_code=403, detail="Only students can join a class using a join code")
+
+    code = (payload.join_code or "").strip().upper()
+    if not code:
+        raise HTTPException(status_code=400, detail="Please enter a valid class join code")
+
+    offering = db.query(AcademicOffering).filter(
+        AcademicOffering.join_code.ilike(code),
+        AcademicOffering.status == "active"
+    ).first()
+    if not offering:
+        raise HTTPException(status_code=404, detail=f"No active class found for join code '{code}'")
+    if offering.join_code_locked:
+        raise HTTPException(status_code=403, detail="Enrollment for this class is currently locked by faculty.")
+
+    existing = db.query(StudentEnrollment).filter(
+        StudentEnrollment.student_id == student.id,
+        StudentEnrollment.offering_id == offering.id
+    ).first()
+    if existing:
+        if existing.status != "enrolled":
+            existing.status = "enrolled"
+            db.commit()
+        already_enrolled = True
+    else:
+        db.add(StudentEnrollment(student_id=student.id, offering_id=offering.id, status="enrolled"))
+        db.commit()
+        already_enrolled = False
+
+    return {
+        "status": "already_enrolled" if already_enrolled else "enrolled",
+        "message": (
+            f"You are already enrolled in {offering.subject.subject_code} - {offering.subject.subject_name}."
+            if already_enrolled
+            else f"Joined {offering.subject.subject_code} - {offering.subject.subject_name}!"
+        ),
+        "offering_id": offering.id,
+        "subject_code": offering.subject.subject_code if offering.subject else "",
+        "subject_name": offering.subject.subject_name if offering.subject else "",
+        "branch_code": offering.division.branch.branch_code if offering.division and offering.division.branch else "",
+        "division_name": offering.division.division_name if offering.division else "",
+        "semester": offering.semester,
+        "join_code": offering.join_code,
+    }
 
 @router.post("/face-enrollment")
 async def enroll_face(
@@ -219,6 +332,7 @@ def get_student_profile(
         urn=student.urn,
         full_name=student.full_name,
         email=current_user.email,
+        branch_code=student.division.branch.branch_code if student.division and student.division.branch else None,
         division_name=student.division.division_name if student.division else None,
         semester=student.semester,
         academic_year=student.academic_year,
