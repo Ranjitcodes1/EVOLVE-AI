@@ -66,9 +66,7 @@ backend/storage/enrollments/*
 backend/weights/arcface_512d.onnx
 
 # 7. IDE & Operating System Files
-.vscode/*
-!.vscode/settings.json
-!.vscode/extensions.json
+.vscode/
 .idea/
 *.swp
 *.swo
@@ -78,3 +76,22 @@ Desktop.ini
 *.log
 backend_out.log
 backend_err.log
+
+# 8. Personal Biometric Samples & Local Benchmark Data
+benchmark_dataset/
+benchmark/*.npy
+benchmark/*.jpg
+
+# 9. Compiled Report Exports (Keep Markdown source only)
+EVOLVE_Project_Report.doc
+EVOLVE_Project_Report.html
+EVOLVE_Project_Report.pdf
+
+# 10. Unused Local Boilerplate
+frontend/AGENTS.md
+frontend/README.md
+frontend/public/file.svg
+frontend/public/globe.svg
+frontend/public/next.svg
+frontend/public/vercel.svg
+frontend/public/window.svg
